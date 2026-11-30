@@ -6,9 +6,7 @@
   "category": "system",
   "description": "Loam transport facade: one stable, bearer-agnostic API over the Logos delivery node. Apps depend on loam_core and call start/join/sendSealed/received while loam_core fans out to every bearer and dedups. See ADR 0015.",
   "main": "loam_core_plugin",
-  "dependencies": [
-    "rln_module"
-  ],
+  "dependencies": [],
   "nix": {
     "packages": {
       "build": [
@@ -29,6 +27,7 @@
   "optional_dependencies": [
     "keycard",
     "delivery_module",
-    "shrooms_mesh"
+    "shrooms_mesh",
+    "rln_module"
   ]
 }
