@@ -101,7 +101,7 @@ inline std::string protoField(const std::string &b, int want) {
 //     with rln=true, the preset name, which needs the RLN modules and a funded membership.
 // Keys that are not node options must be removed by the caller first.
 template <class J>
-J nodeConfig(J app, bool rln = false, const std::string &defaultMode = "Core") {
+J nodeConfig(J app, bool rln = true, const std::string &defaultMode = "Core") {
     J j = app.is_object() ? app : J::object();
     if (j.contains("messagingOverrides") && j["messagingOverrides"].is_object()) {
         for (auto it = j["messagingOverrides"].begin(); it != j["messagingOverrides"].end(); ++it) {
@@ -124,7 +124,7 @@ J nodeConfig(J app, bool rln = false, const std::string &defaultMode = "Core") {
     if (logosTest && rln) {
         j["preset"] = "logos.test";
     } else if (logosTest) {
-        // Mirror of logos-delivery v0.39 networks_config.nim LogosTestConf (RLN off there).
+        // Mirror of logos-delivery networks_config.nim LogosTestConf (fleet keys rotated 2026-11-27), RLN off.
         j["preset"] = "";
         if (!j.contains("clusterId")) j["clusterId"] = 2;
         if (!j.contains("numShardsInNetwork")) j["numShardsInNetwork"] = 8;
@@ -133,12 +133,12 @@ J nodeConfig(J app, bool rln = false, const std::string &defaultMode = "Core") {
         if (!j.contains("enableKadDiscovery")) j["enableKadDiscovery"] = true;
         if (!j.contains("reliabilityEnabled")) j["reliabilityEnabled"] = true;
         if (!j.contains("entryNodes")) j["entryNodes"] = J::array({
-            "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-            "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-            "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-            "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-            "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-            "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV"});
+            "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmN2cCRGr3UWnuvrguHWGPbey2KjCwiCRHE1ELYiPob9uH",
+            "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmPafWwkUdmfNmm9agyNaKhHPkwLKRJx2WzP4YxCtZpsGT",
+            "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF2zynDrd5N4C3feScpojZy7B7guRcqtVhvynTrmUWqcG",
+            "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmNaXL7SXLyAyqAPxpBDayVnD9R9S5AyMZUhoK6C2L5uEc",
+            "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmLMrXFsmuf8vB9hffn9DuKmjeY1uTsCjZwDrVyBtcBB45",
+            "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUZVardTBhqmmTK6wHUAm3SB66mEv5SdfoKwf2X77wTk9"});
     }
     return j;
 }
@@ -253,7 +253,7 @@ public:
         // The createNode config: usually nodeConfig(appSettings, rln).dump().
         std::string nodeConfigJson;
         // RLN expected on the node (only used for the warning when adopting).
-        bool rln = false;
+        bool rln = true;    // the v0.4 testnet runs RLN (delivery_module 0.4)
         // SDS channels: off by default (plain relay; apps repair gaps themselves). Per-topic override.
         bool useChannels = false;
         std::function<bool(const std::string &topic)> channelFor;   // true: this topic uses a channel

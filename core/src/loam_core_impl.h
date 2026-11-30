@@ -150,6 +150,11 @@ private:
     // ourselves and hand _a.at(2) (the untouched payload JSON) straight to the bearer, whose toWire
     // already understands {"_bytes"} / string / array. Members outlive the subscription callbacks.
     std::unique_ptr<logos::LpClient> m_rawDelivery;
+    std::unique_ptr<logos::LpClient> m_rlnClient;   // rln_module: is there an active membership (createNode)
+    std::string m_rlnCfg;                          // the RLN-on node config ("" = never RLN)
+    std::string m_rlnMode = "off";                 // metrics' "rln"
+    static constexpr const char* kLogosTestRegistry = "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
+    static bool hasActiveMembership(const nlohmann::json& reply);
     std::vector<logos::LpSubscription> m_rawSubs;
     loamid::IdentityStore* m_idStore = nullptr; // loam ADR 0004 identity service (lazy-init; new/delete in .cpp)
     bool m_built = false, m_started = false, m_forceMesh = false;

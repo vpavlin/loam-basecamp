@@ -89,11 +89,12 @@ static void vectors(const J &v) {
 
 static void config() {
     printf("nodeConfig\n");
-    J c = nodeConfig<J>(J::object());
-    check(c["preset"] == "" && c["clusterId"] == 2 && c["numShardsInNetwork"] == 8 && c["entryNodes"].size() == 6, "default: logos.test without RLN");
+    check(nodeConfig<J>(J::object())["preset"] == "logos.test", "default (0.8.0, v0.4 testnet): logos.test with RLN");
+    J c = nodeConfig<J>(J::object(), false);
+    check(c["preset"] == "" && c["clusterId"] == 2 && c["numShardsInNetwork"] == 8 && c["entryNodes"].size() == 6, "rln=false: logos.test's parameters without RLN");
     check(c["mode"] == "Core" && c["tcpPort"] == 0 && c["discv5UdpPort"] == 0, "Core, random ports");
     check(nodeConfig<J>(J::object(), true)["preset"] == "logos.test", "rln: the preset name");
-    J l = nodeConfig<J>(J{{"preset", "logos.test"}, {"messagingOverrides", {{"discv5-udp-port", 9100}, {"log-level", "INFO"}}}});
+    J l = nodeConfig<J>(J{{"preset", "logos.test"}, {"messagingOverrides", {{"discv5-udp-port", 9100}, {"log-level", "INFO"}}}}, false);
     check(!l.contains("messagingOverrides") && l["discv5UdpPort"] == 9100 && l["logLevel"] == "INFO" && l["preset"] == "", "layered shape flattened, preset logos.test made RLN-off");
     J o = nodeConfig<J>(J{{"preset", "logos.dev"}, {"mode", "Edge"}});
     check(o["preset"] == "logos.dev" && o["mode"] == "Edge" && !o.contains("clusterId"), "another preset is left alone");
@@ -175,7 +176,7 @@ static void lifecycle() {
         check(got.size() == 1 && chan == 2, "loam_core mode: frames on any topic pass, channel handler registered (before and after ready)");
     }
     {   // Another module created the node and runs it: adopt it.
-        Fake d; d.createErr = "Context already initialized"; DeliveryTransport<J>::Config cfg;
+        Fake d; d.createErr = "Context already initialized"; DeliveryTransport<J>::Config cfg; cfg.rln = false;
         DeliveryTransport<J> t(d.ops(), cfg);
         std::vector<std::string> warnings; t.onWarning = [&](const std::string &w) { warnings.push_back(w); };
         t.join(topic); t.start();

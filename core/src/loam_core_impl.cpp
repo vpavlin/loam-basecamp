@@ -65,8 +65,27 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
     }
     if (useDelivery) {
         DB::Ops ops;
+        // createNode picks the node config at the moment the node is made (see m_rlnCfg below): RLN on
+        // when rln_module already holds an active membership in the logos.test relay registry, RLN off
+        // otherwise. A v0.4 node can't be made again with another config, so a membership that arrives
+        // later takes effect at the next Basecamp start (metrics' "rln" says so).
         ops.createNode = [this](const std::string& cfg, DB::Cb cb) {
-            modules().delivery_module.createNodeAsync(cfg, [cb](StdLogosResult r) { cb(r.success, r.error); });
+            auto create = [this, cb](const std::string& c) {
+                modules().delivery_module.createNodeAsync(c, [cb](StdLogosResult r) { cb(r.success, r.error); });
+            };
+            if (m_rlnCfg.empty()) { create(cfg); return; }
+            if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
+            const std::string rlnCfg = m_rlnCfg;
+            m_rlnClient->invokeAsync("get_memberships", nlohmann::json::array({kLogosTestRegistry}),
+                [this, create, cfg, rlnCfg](nlohmann::json r) {
+                    const bool active = hasActiveMembership(r);
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+                        m_rlnMode = active ? "on" : "off: no active RLN membership yet (sending without proofs; the network does not require them yet)";
+                    }
+                    std::fprintf(stderr, "loam_core: RLN %s\n", active ? "on (active membership)" : "off (no active membership in the logos.test registry)");
+                    create(active ? rlnCfg : cfg);
+                }, 8000);
         };
         ops.start = [this](DB::Cb cb) {
             modules().delivery_module.startAsync([cb](StdLogosResult r) { cb(r.success, r.error); });
@@ -161,17 +180,34 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
         // Parse the app's cfg. loam-only keys are pulled OUT; everything else is the delivery node
         // config, completed by loam::delivery::nodeConfig (include/loam/delivery_transport.hpp, shared
         // with apps that talk to delivery_module directly): layered shape flattened, mode, random ports,
-        // and logos.test WITHOUT RLN unless rln:true (delivery_module >= 0.3.0 attaches RLN to the
-        // preset NAME "logos.test"; without a funded membership every send fails).
+        // and logos.test WITH RLN unless rln:false. 0.8.0 (delivery_module 0.4, the v0.4 testnet): the
+        // network runs RLN, sends need a membership, and rln_module gets one from the network's
+        // allocators by itself. rln:false is for a private/test network only.
         LogosMap j = cfgJson.empty() ? LogosMap::object() : LogosMap::parse(cfgJson, nullptr, false);
         if (!j.is_object()) j = LogosMap::object();
         // useChannels: SDS Reliable Channels allowed for topics an app asked for (see channelFor).
         if (j.contains("useChannels") && j["useChannels"].is_boolean()) cfg.useChannels = j["useChannels"].get<bool>();
         // useBle is ignored since 0.7.5 (no ble_mesh bearer); it is still stripped so old configs stay valid.
-        const bool rln = j.contains("rln") && j["rln"].is_boolean() && j["rln"].get<bool>();
-        cfg.rln = rln;
+        // RLN: "rln": false = always off (a private network); otherwise ON only when rln_module already
+        // has an active membership (picked in ops.createNode), so a node without one still connects and
+        // sends while the network doesn't enforce proofs. Mix is off unless the app asks for it: the
+        // logos.test preset turns it on and its RLN plugin needs the LEZ chain to START the node at all,
+        // and sends don't use Mix at the default anonymityLevel.
+        const bool rlnOff = j.contains("rln") && j["rln"].is_boolean() && !j["rln"].get<bool>();
         for (const char* k : {"hubMode", "useChannels", "useBle", "rln", "useDelivery", "useMesh"}) j.erase(k);  // not node keys
-        cfg.nodeConfigJson = loam::delivery::nodeConfig<LogosMap>(j, rln, m_mode).dump();
+        cfg.rln = false;
+        cfg.nodeConfigJson = loam::delivery::nodeConfig<LogosMap>(j, false, m_mode).dump();
+        m_rlnCfg.clear();
+        m_rlnMode = rlnOff ? "off (rln:false)" : "checking";
+        const bool logosTest = !j.contains("preset") || (j["preset"].is_string() && j["preset"].get<std::string>() == "logos.test");
+        if (!rlnOff && logosTest) {
+            LogosMap r = j;
+            if (!r.contains("mix")) r["mix"] = false;
+            m_rlnCfg = loam::delivery::nodeConfig<LogosMap>(r, true, m_mode).dump();
+        } else if (!rlnOff) {
+            m_rlnMode = "set by the app's preset";
+            cfg.nodeConfigJson = loam::delivery::nodeConfig<LogosMap>(j, true, m_mode).dump();
+        }
         // loam_core polls metrics itself (refreshMetrics, with stall detection) and reports peers.
         cfg.pollMetrics = false;
         // Exactly as loam_core <= 0.7.3: every decoded frame goes to `received` (apps filter), and the
@@ -305,10 +341,24 @@ std::string LoamCoreImpl::setNodeMode(std::string mode) {
     return m_built ? "applied on next start" : "";
 }
 
+// rln_module.get_memberships' reply ({"memberships":[{state…}]}, maybe wrapped or as a string): any active one?
+bool LoamCoreImpl::hasActiveMembership(const nlohmann::json& reply) {
+    nlohmann::json r = reply;
+    for (int i = 0; i < 3 && r.is_string(); i++) r = nlohmann::json::parse(r.get<std::string>(), nullptr, false);
+    if (r.is_object() && !r.contains("memberships") && r.contains("value")) return hasActiveMembership(r["value"]);
+    if (!r.is_object() || !r.contains("memberships") || !r["memberships"].is_array()) return false;
+    for (const auto& m : r["memberships"])
+        if (m.is_object() && m.contains("state") && m["state"].is_string() && m["state"].get<std::string>() == "active") return true;
+    return false;
+}
+
 std::string LoamCoreImpl::metricsJson() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (!m_built) return "{\"bearers\":[],\"peers\":-1,\"connected\":false}";
-    return m_bearers.metricsJson();
+    LogosMap m = LogosMap::parse(m_bearers.metricsJson(), nullptr, false);
+    if (!m.is_object()) return m_bearers.metricsJson();
+    m["rln"] = m_rlnMode;
+    return m.dump();
 }
 
 // Drain the receive ring: returns [{topic,sender,payloadB64,ts}, …] and clears it. A headless
