@@ -269,8 +269,10 @@ public:
         int peerlessSeconds = 30;
         int reconnectCooldownSeconds = 45;
         // Adopting a node another module created: if it isn't running (getConnectionStatus) after
-        // this long, start it.
-        int adoptStartAfterSeconds = 30;
+        // this long, start it. getConnectionStatus also says Disconnected for a node that IS started
+        // but has no peers yet, and starting a running node stalled sends (Undergrowth pairing,
+        // 2026-11-30), so wait long: the owner usually starts it within seconds.
+        int adoptStartAfterSeconds = 90;
         // Hand on only frames for topics joined through this transport (other apps share the node).
         // loam_core passes everything on, as it always did; apps filter.
         bool onlyJoinedTopics = true;

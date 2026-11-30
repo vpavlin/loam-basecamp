@@ -195,10 +195,10 @@ static void lifecycle() {
     {   // Adopted, nobody starts it: start it after adoptStartAfterSeconds.
         Fake d; d.createErr = "Context already initialized"; d.conn = "Disconnected"; DeliveryTransport<J>::Config cfg;
         DeliveryTransport<J> t(d.ops(), cfg);
-        t.start(); t.tick(1000); t.tick(20000);
-        check(!t.ready() && d.count("start") == 0, "not yet");
-        t.tick(32000);
-        check(t.ready() && d.count("start") == 1, "started it itself after 30 s");
+        t.start(); t.tick(1000); t.tick(32000);
+        check(!t.ready() && d.count("start") == 0, "not yet after 30 s (a started node without peers also says Disconnected)");
+        t.tick(92000);
+        check(t.ready() && d.count("start") == 1, "started it itself after 90 s");
     }
     {   // A real createNode error.
         Fake d; d.createErr = "Invalid JSON config"; DeliveryTransport<J>::Config cfg;
