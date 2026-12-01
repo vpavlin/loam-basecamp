@@ -4,8 +4,8 @@
   inputs = {
     # port/0.4: delivery_module v0.4.0 (logos-delivery v0.41 line, RLN on the v0.4 testnet registry).
     logos-module-builder.url = "github:logos-co/logos-module-builder/0.3.1";
-    delivery_module.url = "github:logos-co/logos-delivery-module/v0.4.0-rc.4";
-    # rln_module (0.19): a hard dependency so installing loam_core brings the RLN stack, and
+    delivery_module.url = "github:logos-co/logos-delivery-module/v0.4.0";
+    # rln_module (0.20, required by delivery_module 0.4.0): a hard dependency so installing loam_core brings the RLN stack, and
     # with it a membership (rln_module asks the network's allocators by itself). Same rev as delivery.
     rln_module.follows = "delivery_module/rln_module";
     # keycard: universal-interface port of Alisher's module (vpavlin/keycard-basecamp port/0.3).
