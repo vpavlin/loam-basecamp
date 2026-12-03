@@ -45,9 +45,9 @@ public:
     std::string stop();
     std::string setSenderId(std::string id);
     std::string join(std::string topic);
-    // Topics starting with `prefix` go over plain relay instead of SDS reliable channels ("relay"),
-    // or back to channels ("channels"). Per topic, so apps sharing this node keep their own choice.
-    // Call before join(); a topic already joined keeps its mode until the node restarts.
+    // Every topic goes over plain relay unless its prefix was set to "channels" (SDS reliable channels,
+    // opt-in since 0.7.3); "relay" undoes that. Per topic, so apps sharing this node keep their own
+    // choice. Call before join(); a topic already joined keeps its mode until the node restarts.
     std::string setTopicMode(std::string prefix, std::string mode);
     std::string sendSealed(std::string topic, std::string sealedB64);
 
@@ -140,8 +140,8 @@ private:
 
     loam::MultiBearer m_bearers;
     loam::IBearer* m_delivery = nullptr;   // the delivery bearer, owned by m_bearers
-    loam::IBearer* m_mesh = nullptr;
-    std::set<std::string> m_relayPrefixes;   // setTopicMode(prefix, "relay")       // the shrooms_mesh bearer (useMesh), owned by m_bearers
+    loam::IBearer* m_mesh = nullptr;              // the shrooms_mesh bearer (useMesh), owned by m_bearers
+    std::set<std::string> m_channelPrefixes;      // setTopicMode(prefix, "channels"): SDS is opt-in; every other topic is plain relay
     // RAW delivery event subscription. The generated delivery_module.onChannelMessageReceived /
     // onMessageReceived wrappers pre-decode the payload with logos::jsonToBytes, which returns
     // EMPTY for anything that is not a {"_bytes":"…"} object — but the delivery emits the payload
@@ -150,12 +150,17 @@ private:
     // ourselves and hand _a.at(2) (the untouched payload JSON) straight to the bearer, whose toWire
     // already understands {"_bytes"} / string / array. Members outlive the subscription callbacks.
     std::unique_ptr<logos::LpClient> m_rawDelivery;
+    std::unique_ptr<logos::LpClient> m_rlnClient;   // rln_module: is there an active membership (createNode)
+    std::string m_rlnCfg;                          // the RLN-on node config ("" = never RLN)
+    std::string m_rlnMode = "off";                 // metrics' "rln"
+    static constexpr const char* kLogosTestRegistry = "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
+    static bool hasActiveMembership(const nlohmann::json& reply);
     std::vector<logos::LpSubscription> m_rawSubs;
     loamid::IdentityStore* m_idStore = nullptr; // loam ADR 0004 identity service (lazy-init; new/delete in .cpp)
     bool m_built = false, m_started = false, m_forceMesh = false;
     // Peerless watchdog: peer-exchange can't recover from 0 peers (no one to ask), so if the node was
     // connected and stays at 0 peers for a sustained window, re-dial the entryNodes (bearer reconnect).
-    int m_zeroPeerStreak = 0; bool m_everConnected = false; long long m_lastReconnectMs = 0;
+    // (peerless watchdog state lives in loam::delivery::DeliveryTransport)
     // Transport-stall detection (refreshMetrics): see noteMetricsFailure in the .cpp.
     bool m_metricsInFlight = false, m_stalled = false;
     unsigned m_metricsGen = 0;

@@ -6,7 +6,7 @@
 #include "loam_core_impl.h"
 #include "logos_sdk.h"          // umbrella: complete LogosModules + LogosMap (nlohmann::json)
 #include "delivery_bearer.hpp"  // DeliveryBearer<LogosMap> (needs LogosMap → after logos_sdk.h)
-#include "ble_module_bearer.hpp"// BleModuleBearer — fronts the ble_mesh module (Ops bound below)
+#include "ble_module_bearer.hpp"// BleModuleBearer — fronts a flood-mesh module (shrooms_mesh, bound below)
 #include "logos_result.h"      // StdLogosResult {success, value, error}
 #include <QTimer>
 #include <QDir>
@@ -55,19 +55,37 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
     //     at all (delivery_module may be installed and loaded, but nothing is created).
     //   useMesh (default false): shrooms_mesh — frames between your own devices over the Shrooms
     //     mesh. With useDelivery:false it is the only bearer.
-    //   useBle (default false): ble_mesh, see below.
-    bool useDelivery = true, useMesh = false, useBle = false;
+    //   (useBle is gone: the ble_mesh bearer was dropped in 0.7.5, it never worked on desktop.)
+    bool useDelivery = true, useMesh = false;
     {
         const LogosMap f = cfgJson.empty() ? LogosMap::object() : LogosMap::parse(cfgJson, nullptr, false);
         auto flag = [&f](const char* k, bool d) { return (f.is_object() && f.contains(k) && f[k].is_boolean()) ? f[k].get<bool>() : d; };
         useDelivery = flag("useDelivery", true);
         useMesh = flag("useMesh", false);
-        useBle = flag("useBle", false);
     }
     if (useDelivery) {
         DB::Ops ops;
+        // createNode picks the node config at the moment the node is made (see m_rlnCfg below): RLN on
+        // when rln_module already holds an active membership in the logos.test relay registry, RLN off
+        // otherwise. A v0.4 node can't be made again with another config, so a membership that arrives
+        // later takes effect at the next Basecamp start (metrics' "rln" says so).
         ops.createNode = [this](const std::string& cfg, DB::Cb cb) {
-            modules().delivery_module.createNodeAsync(cfg, [cb](StdLogosResult r) { cb(r.success, r.error); });
+            auto create = [this, cb](const std::string& c) {
+                modules().delivery_module.createNodeAsync(c, [cb](StdLogosResult r) { cb(r.success, r.error); });
+            };
+            if (m_rlnCfg.empty()) { create(cfg); return; }
+            if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
+            const std::string rlnCfg = m_rlnCfg;
+            m_rlnClient->invokeAsync("get_memberships", nlohmann::json::array({kLogosTestRegistry}),
+                [this, create, cfg, rlnCfg](nlohmann::json r) {
+                    const bool active = hasActiveMembership(r);
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+                        m_rlnMode = active ? "on" : "off: no active RLN membership yet (sending without proofs; the network does not require them yet)";
+                    }
+                    std::fprintf(stderr, "loam_core: RLN %s\n", active ? "on (active membership)" : "off (no active membership in the logos.test registry)");
+                    create(active ? rlnCfg : cfg);
+                }, 8000);
         };
         ops.start = [this](DB::Cb cb) {
             modules().delivery_module.startAsync([cb](StdLogosResult r) { cb(r.success, r.error); });
@@ -123,14 +141,28 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
             });
             if (sub.valid()) m_rawSubs.push_back(std::move(sub));
         };
+        ops.metrics = [this](std::function<void(bool, const std::string&)> cb) {
+            modules().delivery_module.getNodeInfoAsync("Metrics", [cb](StdLogosResult r) {
+                cb(r.success, r.value.is_string() ? r.value.get<std::string>() : r.value.dump());
+            });
+        };
+        ops.connectionStatus = [this](std::function<void(bool, const std::string&)> cb) {
+            modules().delivery_module.getConnectionStatusAsync([cb](StdLogosResult r) {
+                cb(r.success, r.value.is_string() ? r.value.get<std::string>() : r.value.dump());
+            });
+        };
         ops.onMessage        = [this, rawEvent](DB::RecvCb rcb) { rawEvent("messageReceived", false, rcb); };
         ops.onChannelMessage = [this, rawEvent](DB::RecvCb rcb) { rawEvent("channelMessageReceived", true, rcb); };
 
         DB::Config cfg;
-        cfg.deviceId = m_senderId;
-        cfg.relayOnly = [this](const std::string& topic) {
+        cfg.useChannels = true;
+        cfg.senderId = m_senderId;
+        // Plain relay for every topic unless an app asked for SDS channels (2026-11-03). SDS added a ~19 KB
+        // bloom filter to every message, and every app on Loam repairs gaps with its own catch-up
+        // (loam-sync RBSR) or needs none (Backpack: the newest signed note wins).
+        cfg.channelFor = [this](const std::string& topic) {
             std::lock_guard<std::recursive_mutex> lk(m_mtx);
-            for (const auto& p : m_relayPrefixes) if (topic.compare(0, p.size(), p) == 0) return true;
+            for (const auto& p : m_channelPrefixes) if (topic.compare(0, p.size(), p) == 0) return true;
             return false;
         };
         // Same derivation as the phone (loam-transport real-node.ts senderFor), keyed by a random
@@ -145,70 +177,43 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
                 return out;
             };
         }
-        // Parse the app's cfg. loam-only keys (useChannels, hubMode) are pulled OUT into Config;
-        // everything else is the delivery node config (WakuNodeConf) forwarded verbatim to
-        // createNode — so the app's shard/cluster/entryNodes/preset/mode all pass through.
+        // Parse the app's cfg. loam-only keys are pulled OUT; everything else is the delivery node
+        // config, completed by loam::delivery::nodeConfig (include/loam/delivery_transport.hpp, shared
+        // with apps that talk to delivery_module directly): layered shape flattened, mode, random ports,
+        // and logos.test WITH RLN unless rln:false. 0.8.0 (delivery_module 0.4, the v0.4 testnet): the
+        // network runs RLN, sends need a membership, and rln_module gets one from the network's
+        // allocators by itself. rln:false is for a private/test network only.
         LogosMap j = cfgJson.empty() ? LogosMap::object() : LogosMap::parse(cfgJson, nullptr, false);
         if (!j.is_object()) j = LogosMap::object();
-        if (j.contains("hubMode")     && j["hubMode"].is_boolean())     cfg.hubMode     = j["hubMode"].get<bool>();
-        // useChannels: true → SDS Reliable Channels (mobile parity, default); false → raw relay
-        // (shipping kym's current wire). Keeps loam_core a drop-in — no silent mode flip.
+        // useChannels: SDS Reliable Channels allowed for topics an app asked for (see channelFor).
         if (j.contains("useChannels") && j["useChannels"].is_boolean()) cfg.useChannels = j["useChannels"].get<bool>();
-        // BLE mesh is OFF by default. It is an OPTIONAL second bearer, and wiring it into the
-        // fan-out + dedup receive path made the primary Waku delivery unreliable (intermittent
-        // drops). Waku is the reliable transport; only add the BLE bearer when a caller explicitly
-        // opts in with useBle:true. Default off == the single-Waku-bearer path from before BLE mesh.
-        // rln: false (default) joins the logos.test network WITHOUT RLN. Upstream delivery_module
-        // (>= 0.3.0) attaches RLN to the "logos.test" preset by name, and without a funded membership
-        // every send fails. The library's own logos.test preset has RLN off, so with rln:false we pass
-        // its network parameters explicitly instead of the preset name (same cluster, shards, entry
-        // nodes). rln:true uses the preset — and then needs the RLN modules + a membership.
-        const bool rln = j.contains("rln") && j["rln"].is_boolean() && j["rln"].get<bool>();
-        j.erase("hubMode"); j.erase("useChannels"); j.erase("useBle"); j.erase("rln");
-        j.erase("useDelivery"); j.erase("useMesh");  // not delivery-node keys
-        // Apps written for delivery 0.2.x pass the LAYERED shape ({preset, messagingOverrides:{...}}).
-        // Upstream delivery switches to the legacy FLAT parser as soon as any other top-level key is
-        // present — and we add some below — where "messagingOverrides" is an unknown key (an error).
-        // So flatten it: dash-case messaging keys become the flat (camelCase) node options.
-        if (j.contains("messagingOverrides") && j["messagingOverrides"].is_object()) {
-            for (auto it = j["messagingOverrides"].begin(); it != j["messagingOverrides"].end(); ++it) {
-                std::string k, key = it.key();
-                for (size_t i = 0; i < key.size(); ++i) {
-                    if (key[i] == '-' && i + 1 < key.size()) { k.push_back((char)std::toupper((unsigned char)key[++i])); }
-                    else k.push_back(key[i]);
-                }
-                if (!j.contains(k)) j[k] = it.value();
-            }
-            j.erase("messagingOverrides");
+        // useBle is ignored since 0.7.5 (no ble_mesh bearer); it is still stripped so old configs stay valid.
+        // RLN: "rln": false = always off (a private network); otherwise ON only when rln_module already
+        // has an active membership (picked in ops.createNode), so a node without one still connects and
+        // sends while the network doesn't enforce proofs. Mix is off unless the app asks for it: the
+        // logos.test preset turns it on and its RLN plugin needs the LEZ chain to START the node at all,
+        // and sends don't use Mix at the default anonymityLevel.
+        const bool rlnOff = j.contains("rln") && j["rln"].is_boolean() && !j["rln"].get<bool>();
+        for (const char* k : {"hubMode", "useChannels", "useBle", "rln", "useDelivery", "useMesh"}) j.erase(k);  // not node keys
+        cfg.rln = false;
+        cfg.nodeConfigJson = loam::delivery::nodeConfig<LogosMap>(j, false, m_mode).dump();
+        m_rlnCfg.clear();
+        m_rlnMode = rlnOff ? "off (rln:false)" : "checking";
+        const bool logosTest = !j.contains("preset") || (j["preset"].is_string() && j["preset"].get<std::string>() == "logos.test");
+        if (!rlnOff && logosTest) {
+            LogosMap r = j;
+            if (!r.contains("mix")) r["mix"] = false;
+            m_rlnCfg = loam::delivery::nodeConfig<LogosMap>(r, true, m_mode).dump();
+        } else if (!rlnOff) {
+            m_rlnMode = "set by the app's preset";
+            cfg.nodeConfigJson = loam::delivery::nodeConfig<LogosMap>(j, true, m_mode).dump();
         }
-        if (!j.contains("mode"))   j["mode"]   = m_mode;               // default node mode
-        // Random ports unless the app pins them. The flat config defaults to a FIXED tcp 60000 and
-        // discv5 udp 9000 (QUIC follows the TCP port), so a second node on the machine — another app's,
-        // a hub — failed START_NODE with "Address already in use".
-        if (!j.contains("tcpPort"))       j["tcpPort"] = 0;
-        if (!j.contains("discv5UdpPort")) j["discv5UdpPort"] = 0;
-        const bool logosTest = !j.contains("preset") ||
-            (j["preset"].is_string() && j["preset"].get<std::string>() == "logos.test");
-        if (logosTest && rln) {
-            j["preset"] = "logos.test";                                // cluster-2 (ADR 0008) + RLN
-        } else if (logosTest) {
-            // Mirror of logos-delivery v0.39 networks_config.nim LogosTestConf (RLN off there).
-            j["preset"] = "";
-            if (!j.contains("clusterId"))          j["clusterId"] = 2;
-            if (!j.contains("numShardsInNetwork")) j["numShardsInNetwork"] = 8;
-            if (!j.contains("maxMessageSize"))     j["maxMessageSize"] = "150KiB";
-            if (!j.contains("discv5Discovery"))    j["discv5Discovery"] = true;
-            if (!j.contains("enableKadDiscovery")) j["enableKadDiscovery"] = true;
-            if (!j.contains("reliabilityEnabled")) j["reliabilityEnabled"] = true;
-            if (!j.contains("entryNodes")) j["entryNodes"] = LogosMap::array({
-                "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-                "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-                "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-                "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-                "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-                "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV"});
-        }
-        cfg.nodeCfgJson = j.dump();
+        // loam_core polls metrics itself (refreshMetrics, with stall detection) and reports peers.
+        cfg.pollMetrics = false;
+        // Exactly as loam_core <= 0.7.3: every decoded frame goes to `received` (apps filter), and the
+        // channel receive handler is always registered.
+        cfg.onlyJoinedTopics = false;
+        cfg.alwaysListenChannels = true;
 
         auto db = std::make_unique<DB>(ops, cfg);
         // Turn the bearer's readiness into a statusChanged("Connected") event: start() returns
@@ -216,30 +221,12 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
         // not from the start() callback.
         db->onReady = [this] { setStatus("Connected"); };
         db->onError = [this](const std::string& msg) { setStatus("Delivery error: " + msg); };
+        db->onWarning = [](const std::string&) {};   // logged to stderr by the transport
         m_delivery = db.get();
         m_bearers.add(std::move(db));
     }
 
-    // Second bearer: the ble_mesh module (flood-gossip over Bluetooth). OFF unless useBle:true —
-    // see above. When enabled the MultiBearer fans each write to it too and dedups its frames
-    // against the Waku copy by frameId. Kept behind the flag so Waku-only delivery stays the
-    // reliable default and the BLE code is here for when the mesh work resumes.
-    if (useBle) {
-        loam::BleModuleBearer::Ops bops;
-        bops.start = [this] { modules().ble_mesh.startAsync([](std::string) {}); };
-        bops.flood = [this](const std::string& topic, const std::string& payloadB64) {
-          modules().ble_mesh.floodAsync(topic, payloadB64, [](std::string) {});
-        };
-        bops.onFrame = [this](loam::BleModuleBearer::FrameRecvCb cb) {
-          modules().ble_mesh.onFrameReceived(
-            [cb](const std::string& topic, const std::string& sender, const std::string& payloadB64, int64_t ts) {
-              cb(topic, sender, payloadB64, ts);
-            });
-        };
-        m_bearers.add(std::make_unique<loam::BleModuleBearer>(bops));
-    }
-
-    // shrooms_mesh: the same module shape as ble_mesh, over the Shrooms mesh (TCP 7392 between your
+    // shrooms_mesh: a mesh module (BleModuleBearer shape), over the Shrooms mesh (TCP 7392 between your
     // own devices). Ready as soon as it starts; with no delivery bearer it is what makes us Connected.
     if (useMesh) {
         loam::BleModuleBearer::Ops mops;
@@ -300,8 +287,8 @@ std::string LoamCoreImpl::setSenderId(std::string id) {
 std::string LoamCoreImpl::setTopicMode(std::string prefix, std::string mode) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (prefix.empty()) return "empty prefix";
-    if (mode == "relay") m_relayPrefixes.insert(prefix);
-    else if (mode == "channels") m_relayPrefixes.erase(prefix);
+    if (mode == "relay") m_channelPrefixes.erase(prefix);
+    else if (mode == "channels") m_channelPrefixes.insert(prefix);
     else return "mode must be relay or channels";
     return "";
 }
@@ -345,7 +332,7 @@ std::string LoamCoreImpl::setBearerPriority(std::string orderCsv) {
 std::string LoamCoreImpl::forceMesh(std::string on) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     m_forceMesh = (on == "1" || on == "true");
-    return "";   // no-op until the ble_mesh bearer exists (Phase 4); stored for then
+    return "";   // no-op (there is no Bluetooth bearer on desktop); stored for a future mesh bearer
 }
 
 std::string LoamCoreImpl::setNodeMode(std::string mode) {
@@ -354,10 +341,24 @@ std::string LoamCoreImpl::setNodeMode(std::string mode) {
     return m_built ? "applied on next start" : "";
 }
 
+// rln_module.get_memberships' reply ({"memberships":[{state…}]}, maybe wrapped or as a string): any active one?
+bool LoamCoreImpl::hasActiveMembership(const nlohmann::json& reply) {
+    nlohmann::json r = reply;
+    for (int i = 0; i < 3 && r.is_string(); i++) r = nlohmann::json::parse(r.get<std::string>(), nullptr, false);
+    if (r.is_object() && !r.contains("memberships") && r.contains("value")) return hasActiveMembership(r["value"]);
+    if (!r.is_object() || !r.contains("memberships") || !r["memberships"].is_array()) return false;
+    for (const auto& m : r["memberships"])
+        if (m.is_object() && m.contains("state") && m["state"].is_string() && m["state"].get<std::string>() == "active") return true;
+    return false;
+}
+
 std::string LoamCoreImpl::metricsJson() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (!m_built) return "{\"bearers\":[],\"peers\":-1,\"connected\":false}";
-    return m_bearers.metricsJson();
+    LogosMap m = LogosMap::parse(m_bearers.metricsJson(), nullptr, false);
+    if (!m.is_object()) return m_bearers.metricsJson();
+    m["rln"] = m_rlnMode;
+    return m.dump();
 }
 
 // Drain the receive ring: returns [{topic,sender,payloadB64,ts}, …] and clears it. A headless
@@ -416,6 +417,7 @@ void LoamCoreImpl::refreshMetrics() {
     if (!m_built || !m_delivery) return;
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+    static_cast<DB*>(m_delivery)->tick(now);   // adopting a node another module created: probe it, start it if nobody does
     if (!m_delivery->ready()) return;
     if (m_lastMetricsOkMs == 0) m_lastMetricsOkMs = now;
     // One metrics call at a time: a wedged delivery node ("request queue full") would otherwise get a
@@ -445,21 +447,10 @@ void LoamCoreImpl::refreshMetrics() {
                 if (sp != std::string::npos) try { peers = (long)std::stod(ln.substr(sp + 1)); } catch (...) {}
             }
         }
-        if (peers >= 0) { m_delivery->setPeers(peers); m_bearers.overallPeers = peers; }
-        // Peerless watchdog. Peer-exchange keeps peers healthy while connected but cannot bootstrap from
-        // 0 (the PX loop asks an existing peer — none, when peerless). So if the node was connected and
-        // then sits at 0 peers for ~30s (10 polls @3s), re-dial the entryNodes via the bearer reconnect.
-        // Cooldown 45s so a genuinely-down fleet doesn't cause a restart storm.
-        if (peers > 0) { m_everConnected = true; m_zeroPeerStreak = 0; }
-        else if (peers == 0 && m_everConnected && ++m_zeroPeerStreak >= 10) {
-            long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now - m_lastReconnectMs > 45000) {
-                m_lastReconnectMs = now; m_zeroPeerStreak = 0;
-                fprintf(stderr, "loam: node peerless ~30s → re-dialing entryNodes (PX can't recover from 0)\n"); fflush(stderr);
-                if (m_delivery) m_delivery->reconnect();
-            }
-        }
+        if (peers >= 0) m_bearers.overallPeers = peers;
+        // Peerless watchdog (in the transport): peer exchange can't bootstrap from 0, so a node that had
+        // peers and sits at 0 for ~30 s is stopped and started to re-dial the entry nodes (45 s cooldown).
+        if (m_delivery) static_cast<DB*>(m_delivery)->notePeers(peers, t);
         metricsChanged(m_bearers.metricsJson());
     });
 }
