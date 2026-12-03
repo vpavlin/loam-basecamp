@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <thread>
 
 using J = nlohmann::json;
 using namespace loam::delivery;
@@ -97,6 +98,11 @@ static void config() {
     J l = nodeConfig<J>(J{{"preset", "logos.test"}, {"messagingOverrides", {{"discv5-udp-port", 9100}, {"log-level", "INFO"}}}}, false);
     check(!l.contains("messagingOverrides") && l["discv5UdpPort"] == 9100 && l["logLevel"] == "INFO" && l["preset"] == "", "layered shape flattened, preset logos.test made RLN-off");
     J o = nodeConfig<J>(J{{"preset", "logos.dev"}, {"mode", "Edge"}});
+    const std::string dead = "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj";
+    J r = nodeConfig<J>(J{{"preset", "logos.test"}, {"entryNodes", {dead}}}, false);
+    check(r["entryNodes"].size() == 6 && r["entryNodes"].dump().find("16Uiu2HAmQ9X2") == std::string::npos, "an app's retired fleet addresses are replaced by the current ones");
+    J m = nodeConfig<J>(J{{"entryNodes", {dead, "/ip4/10.0.0.1/tcp/1/p2p/16Uiu2X"}}}, false);
+    check(m["entryNodes"].size() == 1 && m["entryNodes"][0] == "/ip4/10.0.0.1/tcp/1/p2p/16Uiu2X", "an app's own entry node is kept");
     check(o["preset"] == "logos.dev" && o["mode"] == "Edge" && !o.contains("clusterId"), "another preset is left alone");
 }
 
@@ -199,6 +205,25 @@ static void lifecycle() {
         check(!t.ready() && d.count("start") == 0, "not yet after 30 s (a started node without peers also says Disconnected)");
         t.tick(92000);
         check(t.ready() && d.count("start") == 1, "started it itself after 90 s");
+    }
+    {   // delivery_module 0.4: stop() answers before the node has stopped; the start right after is refused.
+        Fake d; DeliveryTransport<J>::Config cfg; DeliveryTransport<J> t([&] {
+            auto o = d.ops();
+            o.start = [&d](auto cb) {
+                d.calls.push_back("start");
+                if (d.count("start") == 2) { cb(false, "failed to start: cannot start before a stop completes"); return; }
+                cb(true, ""); d.started(true, "");
+            };
+            return o; }(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.join(topic); t.start();
+        t.notePeers(0, 1000); t.notePeers(0, 62000);
+        check(d.count("start") == 2 && !t.ready() && err.empty(), "restart refused while still stopping: not an error");
+        t.tick(62500);
+        check(d.count("start") == 2, "waits before starting again");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+        t.tick(64600);
+        check(d.count("start") == 3 && t.ready() && err.empty() && d.subscribed.size() == 2, "started again once stopped, topics joined again");
     }
     {   // A real createNode error.
         Fake d; d.createErr = "Invalid JSON config"; DeliveryTransport<J>::Config cfg;

@@ -100,6 +100,16 @@ inline std::string protoField(const std::string &b, int want) {
 //     logos.test's own parameters (cluster 2, 8 shards, the fleet entry nodes), which is RLN off;
 //     with rln=true, the preset name, which needs the RLN modules and a funded membership.
 // Keys that are not node options must be removed by the caller first.
+//   - entry nodes with the logos.test fleet's retired identities (keys rotated 2026-11-27) are dropped:
+//     apps built before that pass them, and they replace ours, so every dial fails and the node has no peers.
+inline bool isRetiredEntryNode(const std::string &addr) {
+    for (const char *id : {"16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj", "16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
+                           "16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3", "16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
+                           "16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF", "16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV"})
+        if (addr.find(id) != std::string::npos) return true;
+    return false;
+}
+
 template <class J>
 J nodeConfig(J app, bool rln = true, const std::string &defaultMode = "Core") {
     J j = app.is_object() ? app : J::object();
@@ -113,6 +123,12 @@ J nodeConfig(J app, bool rln = true, const std::string &defaultMode = "Core") {
             if (!j.contains(k)) j[k] = it.value();
         }
         j.erase("messagingOverrides");
+    }
+    if (j.contains("entryNodes") && j["entryNodes"].is_array()) {
+        J keep = J::array();
+        for (const auto &e : j["entryNodes"])
+            if (!(e.is_string() && isRetiredEntryNode(e.template get<std::string>()))) keep.push_back(e);
+        if (keep.empty()) j.erase("entryNodes"); else j["entryNodes"] = keep;
     }
     if (!j.contains("mode")) j["mode"] = defaultMode;
     // The flat config defaults to FIXED tcp 60000 / discv5 udp 9000: a second node on the machine
@@ -339,6 +355,7 @@ public:
     // Call every few seconds (loam_core: 3 s). Polls metrics for the peer count (when Ops::metrics
     // is set), runs the peerless watchdog and the adopt fallback.
     void tick(long long nowMs) {
+        if (m_startAgainAtMs && steadyMs() >= m_startAgainAtMs) { m_startAgainAtMs = 0; startNode(); return; }
         if (m_adopting && !m_ready) {
             if (m_adoptAtMs == 0) m_adoptAtMs = nowMs;
             probeAdopted();
@@ -385,7 +402,7 @@ public:
         // A restart that never reported back (the node was hung) blocks a new one for 60 s only.
         const long long now = steadyMs();
         if (!m_everReady || (m_reconnecting && now - m_reconnectAtMs < 60000)) return;
-        m_reconnecting = true; m_reconnectAtMs = now; m_ready = false;
+        m_reconnecting = true; m_reconnectAtMs = now; m_ready = false; m_stopWaitSinceMs = 0; m_startAgainAtMs = 0;
         auto again = [this]() { startNode(); };
         if (m_ops.stop) m_ops.stop([again](bool, const std::string &) { again(); });
         else again();
@@ -473,12 +490,24 @@ public:
         std::string s; for (char c : connectionStatus) s.push_back((char)std::tolower((unsigned char)c));
         return s.find("connected") != std::string::npos && s.find("disconnected") == std::string::npos;
     }
+    // delivery_module 0.4 answers stop() before the node has stopped, and refuses a start until then
+    // ("cannot start before a stop completes"). Not an error: start again soon, for up to 3 minutes.
+    static bool isStillStopping(const std::string &err) { return err.find("before a stop completes") != std::string::npos; }
 private:
+    bool startAgainLater(const std::string &err) {
+        if (!isStillStopping(err)) return false;
+        const long long now = steadyMs();
+        if (m_stopWaitSinceMs == 0) m_stopWaitSinceMs = now;
+        if (now - m_stopWaitSinceMs > 180000) return false;
+        m_awaitStart = false; m_startAgainAtMs = now + 2000; m_reconnectAtMs = now;
+        return true;
+    }
     void startNode() {
         if (!m_ops.start) { m_starting = false; fail("delivery_module has no start"); return; }
         m_awaitStart = (bool)m_ops.onNodeStarted;    // set BEFORE dispatch: the event may beat the reply
         m_ops.start([this](bool ok, const std::string &err) {
             if (!ok) {
+                if (startAgainLater(err)) return;
                 // A reconnect's start may only have timed out and still complete: keep waiting for nodeStarted.
                 if (m_reconnecting && m_ops.onNodeStarted) { std::fprintf(stderr, "loam delivery: reconnect start: %s\n", err.c_str()); return; }
                 // Adopting: the owner may have started it after all. Keep probing.
@@ -493,13 +522,14 @@ private:
     void onStarted(bool ok, const std::string &msg) {
         if (!m_awaitStart) return;
         m_awaitStart = false;
+        if (!ok && startAgainLater(msg)) return;
         if (!ok) { m_starting = false; m_reconnecting = false; fail("node failed to start: " + msg); return; }
         becomeReady();
     }
     void becomeReady() {
         const bool wasReady = m_everReady;
         m_ready = true; m_starting = false; m_reconnecting = false; m_adopting = false; m_everReady = true;
-        m_awaitStart = false; m_error.clear();
+        m_awaitStart = false; m_startAgainAtMs = 0; m_stopWaitSinceMs = 0; m_error.clear();
         if (m_cfg.resubscribeAfterReady && !wasReady) subscribeReceive();
         for (const auto &t : m_topics) doJoin(t);
         if (onReady) onReady();
@@ -537,6 +567,7 @@ private:
     bool m_adopted = false, m_adopting = false, m_adoptStarted = false, m_probeInFlight = false;
     long long m_adoptAtMs = 0;
     bool m_metricsInFlight = false, m_everConnected = false;
+    long long m_startAgainAtMs = 0, m_stopWaitSinceMs = 0;
     long long m_zeroSinceMs = 0, m_lastReconnectMs = 0, m_reconnectAtMs = 0;
     long m_peers = -1;
     int m_repr = 0;
