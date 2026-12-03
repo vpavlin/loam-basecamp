@@ -491,15 +491,16 @@ public:
         return s.find("connected") != std::string::npos && s.find("disconnected") == std::string::npos;
     }
     // delivery_module 0.4 answers stop() before the node has stopped, and refuses a start until then
-    // ("cannot start before a stop completes"). Not an error: start again soon, for up to 3 minutes.
+    // ("cannot start before a stop completes"). Not an error: start again every 2 s, after 3 minutes every 30 s.
     static bool isStillStopping(const std::string &err) { return err.find("before a stop completes") != std::string::npos; }
 private:
     bool startAgainLater(const std::string &err) {
         if (!isStillStopping(err)) return false;
         const long long now = steadyMs();
         if (m_stopWaitSinceMs == 0) m_stopWaitSinceMs = now;
-        if (now - m_stopWaitSinceMs > 180000) return false;
-        m_awaitStart = false; m_startAgainAtMs = now + 2000; m_reconnectAtMs = now;
+        const bool late = now - m_stopWaitSinceMs > 180000;   // never give up: nothing else would start it again
+        if (late && m_error.empty()) fail("the Delivery node has been stopping for 3 minutes; still trying to start it again");
+        m_awaitStart = false; m_startAgainAtMs = now + (late ? 30000 : 2000); m_reconnectAtMs = now;
         return true;
     }
     void startNode() {
