@@ -70,8 +70,16 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
         // otherwise. A v0.4 node can't be made again with another config, so a membership that arrives
         // later takes effect at the next Basecamp start (metrics' "rln" says so).
         ops.createNode = [this](const std::string& cfg, DB::Cb cb) {
+            // Through the raw client with a long timeout, not the generated createNodeAsync: that waits the
+            // protocol default, and making a node with RLN on (the plugin loads the membership and the tree)
+            // takes longer, so the reply came back null while delivery_module went on making the node.
             auto create = [this, cb](const std::string& c) {
-                modules().delivery_module.createNodeAsync(c, [cb](StdLogosResult r) { cb(r.success, r.error); });
+                if (!m_rawDelivery) m_rawDelivery = std::make_unique<logos::LpClient>("delivery_module", "loam_core");
+                m_rawDelivery->invokeAsync("createNode", nlohmann::json::array({c}),
+                    [cb](nlohmann::json j) {
+                        if (!j.is_object()) { cb(false, "delivery_module didn't answer createNode within 3 minutes"); return; }
+                        cb(j.value("success", false), j.contains("error") && j["error"].is_string() ? j["error"].get<std::string>() : std::string());
+                    }, kCreateNodeTimeoutMs);
             };
             if (m_rlnCfg.empty()) { create(cfg); return; }
             if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
@@ -84,7 +92,14 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
                         m_rlnMode = active ? "on" : "off: no active RLN membership yet (sending without proofs; the network does not require them yet)";
                     }
                     std::fprintf(stderr, "loam_core: RLN %s\n", active ? "on (active membership)" : "off (no active membership in the logos.test registry)");
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+                        m_rlnNodeOn = active;
+                        m_rlnInfo["nodeRln"] = active;
+                        m_rlnInfo["membership"] = active ? "active" : "none";
+                    }
                     create(active ? rlnCfg : cfg);
+                    if (!active) rlnClaim();   // takes effect at the next start (a v0.4 node can't be made again)
                 }, 8000);
         };
         ops.start = [this](DB::Cb cb) {
@@ -352,12 +367,129 @@ bool LoamCoreImpl::hasActiveMembership(const nlohmann::json& reply) {
     return false;
 }
 
+// ── RLN membership (loam-transport ADR 0024) ────────────────────────────────
+// Loam owns the device's membership: it claims one from the network's allocator when there is none
+// and reports state + this epoch's quota in metrics' "rlnInfo". Apps never touch RLN.
+nlohmann::json LoamCoreImpl::rlnUnwrap(const nlohmann::json& reply) {
+    nlohmann::json r = reply;
+    for (int i = 0; i < 3; i++) {
+        if (r.is_string()) { r = nlohmann::json::parse(r.get<std::string>(), nullptr, false); continue; }
+        if (r.is_object() && r.contains("value") && r.size() <= 3 && !r.contains("state") && !r.contains("remaining")) { r = r["value"]; continue; }
+        break;
+    }
+    return r.is_discarded() ? nlohmann::json() : r;
+}
+
+void LoamCoreImpl::rlnNoteState(const nlohmann::json& reply) {
+    // {"state":…, "rate_limit"?, "provisioning"?:{"step","detail"}, "failed_reason"?, "retryable"?}
+    const nlohmann::json r = rlnUnwrap(reply);
+    if (!r.is_object()) return;
+    auto str = [&r](const char* k) { return r.contains(k) && r[k].is_string() ? r[k].get<std::string>() : std::string(); };
+    std::string state = str("state");
+    if (state.empty()) return;
+    if (state == "unknown" && r.contains("provisioning")) state = "claiming";
+    m_rlnInfo["membership"] = state;
+    if (r.contains("rate_limit")) {
+        const auto& rl = r["rate_limit"];
+        m_rlnInfo["rateLimit"] = rl.is_number() ? rl.get<long long>() : (rl.is_string() ? std::atoll(rl.get<std::string>().c_str()) : 0LL);
+    }
+    m_rlnInfo.erase("step"); m_rlnInfo.erase("detail");
+    if (r.contains("provisioning") && r["provisioning"].is_object()) {
+        const auto& p = r["provisioning"];
+        if (p.contains("step") && p["step"].is_string()) m_rlnInfo["step"] = p["step"];
+        if (p.contains("detail") && p["detail"].is_string()) m_rlnInfo["detail"] = p["detail"];
+    }
+    if (state == "failed" || state == "erased") m_rlnInfo["detail"] = str("failed_reason");
+    // A membership that became active after the node was made applies at the next start.
+    m_rlnInfo["appliesAtNextStart"] = (state == "active" || state == "grace_period") && !m_rlnNodeOn;
+}
+
+void LoamCoreImpl::rlnClaim() {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    if (m_rlnCfg.empty()) return;
+    if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
+    m_rlnLastClaimMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    m_rlnInfo["membership"] = "claiming";
+    std::fprintf(stderr, "loam_core: RLN: no membership, claiming one from the network's allocator\n");
+    // Options: a JSON array (rate_limit only; default 100). The allocator is asked first; a pass
+    // already running is reported, never duplicated.
+    m_rlnClient->invokeAsync("ensure_membership", nlohmann::json::array({kLogosTestRegistry, "[]"}),
+        [this](nlohmann::json r) {
+            std::lock_guard<std::recursive_mutex> lk(m_mtx);
+            if (r.is_null()) { m_rlnInfo["membership"] = "unavailable"; m_rlnInfo["detail"] = "rln_module didn't answer (is it installed?)"; return; }
+            rlnNoteState(r);
+        }, 15000);
+}
+
+void LoamCoreImpl::rlnPoll(long long nowMs) {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    if (m_rlnCfg.empty() || m_rlnPollInFlight) return;
+    if (!m_rlnInfo.contains("membership")) return;           // createNode hasn't asked yet
+    // The membership state changes rarely: every 30 s. The quota is a local read in rln_module and is what
+    // the card's bar shows, so while a membership is live it's read on every metrics tick (3 s).
+    if (nowMs >= m_rlnNextPollMs) {
+        m_rlnNextPollMs = nowMs + 30000;
+    } else {
+        const std::string st = m_rlnInfo.value("membership", std::string());
+        if (st == "active" || st == "grace_period") rlnQuota();
+        return;
+    }
+    if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
+    m_rlnPollInFlight = true;
+    m_rlnClient->invokeAsync("get_membership_state", nlohmann::json::array({kLogosTestRegistry, kDeliveryRlnId}),
+        [this, nowMs](nlohmann::json r) {
+            std::lock_guard<std::recursive_mutex> lk(m_mtx);
+            m_rlnPollInFlight = false;
+            if (r.is_null()) return;
+            rlnNoteState(r);
+            const std::string st = m_rlnInfo.value("membership", std::string());
+            // Nothing live and no pass running: claim again, at most once an hour.
+            if ((st == "none" || st == "unknown" || st == "failed" || st == "expired" || st == "erased")
+                && nowMs - m_rlnLastClaimMs > 3600000) { rlnClaim(); return; }
+            if (st != "active" && st != "grace_period") { m_rlnInfo.erase("epoch"); return; }
+            rlnQuota();
+        }, 8000);
+}
+
+void LoamCoreImpl::rlnQuota() {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    if (m_rlnQuotaInFlight) return;
+    if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
+    m_rlnQuotaInFlight = true;
+    {
+            const long long unixS = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            m_rlnClient->invokeAsync("get_epoch_quota",
+                nlohmann::json::array({kLogosTestRegistry, kDeliveryRlnId, std::to_string(unixS)}),
+                [this, unixS](nlohmann::json q) {
+                    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+                    m_rlnQuotaInFlight = false;
+                    q = rlnUnwrap(q);
+                    if (!q.is_object() || !q.contains("remaining")) return;
+                    auto num = [&q](const char* k) -> long long {
+                        if (!q.contains(k)) return 0; const auto& v = q[k];
+                        return v.is_number() ? v.get<long long>() : (v.is_string() ? std::atoll(v.get<std::string>().c_str()) : 0LL);
+                    };
+                    const long long limit = num("rate_limit"), remaining = num("remaining");
+                    m_rlnInfo["epoch"] = {{"index", num("epoch_index")}, {"limit", limit}, {"remaining", remaining},
+                                          {"used", limit > remaining ? limit - remaining : 0},
+                                          {"endsInSec", 600 - (unixS % 600)},
+                                          {"endsAtUnix", unixS - (unixS % 600) + 600}};   // the view counts down to it every second
+                }, 8000);
+    }
+}
+
 std::string LoamCoreImpl::metricsJson() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (!m_built) return "{\"bearers\":[],\"peers\":-1,\"connected\":false}";
     LogosMap m = LogosMap::parse(m_bearers.metricsJson(), nullptr, false);
     if (!m.is_object()) return m_bearers.metricsJson();
     m["rln"] = m_rlnMode;
+    if (!m_rlnCfg.empty()) {
+        m["rlnInfo"] = m_rlnInfo;
+        m["rlnInfo"]["nodeUp"] = (bool)(m_delivery && m_delivery->ready());   // proofs only go out on a running node
+    }
     return m.dump();
 }
 
@@ -418,6 +550,7 @@ void LoamCoreImpl::refreshMetrics() {
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     static_cast<DB*>(m_delivery)->tick(now);   // adopting a node another module created: probe it, start it if nobody does
+    rlnPoll(now);
     if (!m_delivery->ready()) return;
     if (m_lastMetricsOkMs == 0) m_lastMetricsOkMs = now;
     // One metrics call at a time: a wedged delivery node ("request queue full") would otherwise get a

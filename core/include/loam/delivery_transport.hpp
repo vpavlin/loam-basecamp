@@ -283,6 +283,7 @@ public:
         // the entry nodes (peer exchange can't recover from 0). Twice as long before the first connect,
         // three times as long on an adopted node. 0 = off.
         int peerlessSeconds = 30;
+        int createNodeRetrySeconds = 30;        // ask createNode again after a failed or unanswered one
         int startInProgressRetrySeconds = 30;   // retry a start refused as "a start is in progress"
         int reconnectCooldownSeconds = 45;
         // Adopting a node another module created: if it isn't running (getConnectionStatus) after
@@ -319,12 +320,7 @@ public:
             m_ops.onNodeStarted([this](bool ok, const std::string &msg) { onStarted(ok, msg); });
         }
         if (!m_ops.createNode) { m_starting = false; fail("delivery_module has no createNode"); return; }
-        m_ops.createNode(m_cfg.nodeConfigJson, [this](bool ok, const std::string &err) {
-            if (!ok && isAlreadyInitialized(err)) { m_nodeMade = true; adopt(); return; }
-            if (!ok) { m_starting = false; fail("createNode: " + err); return; }
-            m_nodeMade = true;
-            startNode();
-        });
+        createNode();
     }
 
     // Listen on a content topic. Before the node is up the topic is remembered and joined later.
@@ -358,6 +354,7 @@ public:
     // is set), runs the peerless watchdog and the adopt fallback.
     void tick(long long nowMs) {
         if (m_inProgressSinceMs && !m_ready) probeAdopted();
+        if (m_createAgainAtMs && !m_nodeMade && !m_ready && steadyMs() >= m_createAgainAtMs) { createNode(); return; }
         if (m_startAgainAtMs && steadyMs() >= m_startAgainAtMs) { m_startAgainAtMs = 0; startNode(); return; }
         if (m_adopting && !m_ready) {
             if (m_adoptAtMs == 0) m_adoptAtMs = nowMs;
@@ -506,6 +503,23 @@ public:
     // try again every startInProgressRetrySeconds (30 s) in case it died without a word.
     static bool isStartInProgress(const std::string &err) { return err.find("start is in progress") != std::string::npos; }
 private:
+    // createNode can fail without the node failing: a node made with RLN takes longer than an IPC call
+    // may wait, so the reply is null ("expected a result object, got null") while delivery_module goes on
+    // making it. Never give up on it (nothing else would make the node): show the error and ask again every
+    // createNodeRetrySeconds. The next ask either makes the node or is told it already exists, and adopts it.
+    void createNode() {
+        m_createAgainAtMs = 0;
+        m_ops.createNode(m_cfg.nodeConfigJson, [this](bool ok, const std::string &err) {
+            if (!ok && isAlreadyInitialized(err)) { m_nodeMade = true; adopt(); return; }
+            if (!ok) {
+                fail("createNode: " + err + " (trying again in " + std::to_string(m_cfg.createNodeRetrySeconds) + " s)");
+                m_createAgainAtMs = steadyMs() + (long long)m_cfg.createNodeRetrySeconds * 1000;
+                return;                               // m_starting stays set: tick() asks again
+            }
+            m_nodeMade = true;
+            startNode();
+        });
+    }
     bool startAgainLater(const std::string &err) {
         if (isStartInProgress(err)) {
             const long long now = steadyMs();
@@ -593,7 +607,7 @@ private:
     bool m_nodeMade = false;                 // createNode succeeded (or another module had made it)
     long long m_inProgressSinceMs = 0;       // waiting for a start that is still in progress
     bool m_metricsInFlight = false, m_everConnected = false;
-    long long m_startAgainAtMs = 0, m_stopWaitSinceMs = 0;
+    long long m_startAgainAtMs = 0, m_stopWaitSinceMs = 0, m_createAgainAtMs = 0;
     long long m_zeroSinceMs = 0, m_lastReconnectMs = 0, m_reconnectAtMs = 0;
     long m_peers = -1;
     int m_repr = 0;
