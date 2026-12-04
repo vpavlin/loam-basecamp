@@ -493,8 +493,20 @@ public:
     // delivery_module 0.4 answers stop() before the node has stopped, and refuses a start until then
     // ("cannot start before a stop completes"). Not an error: start again every 2 s, after 3 minutes every 30 s.
     static bool isStillStopping(const std::string &err) { return err.find("before a stop completes") != std::string::npos; }
+    // Another module sharing the node started it at the same moment ("cannot start while a start is in
+    // progress"; seen on a fresh Basecamp where two modules come up together). Not an error either: that
+    // start will finish. Wait for it like an adopted node: probe it, take its nodeStarted, and start it
+    // ourselves only if it still isn't running after adoptStartAfterSeconds.
+    static bool isStartInProgress(const std::string &err) { return err.find("start is in progress") != std::string::npos; }
 private:
     bool startAgainLater(const std::string &err) {
+        if (isStartInProgress(err)) {
+            warn("another module is starting the shared delivery node; waiting for it");
+            m_adopting = true; m_adoptStarted = false; m_adoptAtMs = 0;
+            m_awaitStart = (bool)m_ops.onNodeStarted;
+            probeAdopted();
+            return true;
+        }
         if (!isStillStopping(err)) return false;
         const long long now = steadyMs();
         if (m_stopWaitSinceMs == 0) m_stopWaitSinceMs = now;
