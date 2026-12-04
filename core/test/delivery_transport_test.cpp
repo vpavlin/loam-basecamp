@@ -225,6 +225,48 @@ static void lifecycle() {
         t.tick(64600);
         check(d.count("start") == 3 && t.ready() && err.empty() && d.subscribed.size() == 2, "started again once stopped, topics joined again");
     }
+    {   // Two modules start the shared node at once; ours loses (its nodeStarted says "start is in progress").
+        Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.join(topic); t.start();
+        d.started(false, "failed to start: cannot start while a start is in progress");
+        check(!t.ready() && err.empty() && t.status() == "adopting", "start in progress (event): not an error, waiting for the other start");
+        t.tick(1000); t.tick(30000);
+        check(d.count("start") == 1, "does not start it again while the other start runs");
+        d.started(true, "");
+        check(t.ready() && err.empty() && d.subscribed.size() == 1, "ready when the other module's start finishes, topic joined");
+    }
+    {   // Same, but the refusal comes as start()'s reply.
+        Fake d; d.conn = "Disconnected"; DeliveryTransport<J>::Config cfg;
+        DeliveryTransport<J> t([&] { auto o = d.ops();
+            o.start = [&d](auto cb) { d.calls.push_back("start"); cb(false, "cannot start while a start is in progress"); };
+            return o; }(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.start();
+        check(!t.ready() && err.empty(), "start in progress (reply): not an error");
+        d.conn = "Connected"; t.tick(5000);
+        check(t.ready() && err.empty(), "ready once the node is running (probe)");
+    }
+    {   // We win, but the loser's refusal reaches us first (nodeStarted goes to every module).
+        Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.start();
+        d.started(false, "failed to start: cannot start while a start is in progress");
+        d.started(true, "");
+        check(t.ready() && err.empty(), "the other module's refusal doesn't fail our own start");
+    }
+    {   // The other start never finishes: start it ourselves after adoptStartAfterSeconds.
+        Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        t.start();
+        d.started(false, "failed to start: cannot start while a start is in progress");
+        t.tick(1000); t.tick(92000);
+        check(d.count("start") == 2, "starts it again after 90 s");
+        d.started(true, "");
+        check(t.ready(), "ready after its own start");
+    }
     {   // A real createNode error.
         Fake d; d.createErr = "Invalid JSON config"; DeliveryTransport<J>::Config cfg;
         DeliveryTransport<J> t(d.ops(), cfg);
