@@ -33,6 +33,10 @@ void LoamCoreImpl::onContextReady() {
                                   const std::string& sealed, int64_t ts) {
         const std::string b64 = loam::b64::encode(sealed);
         received(topic, sender, b64, ts);          // the QRO event (for GUI/app cores)
+        if (topic == kSponsorTopic) {
+            std::lock_guard<std::recursive_mutex> lk(m_mtx);
+            if (m_sponsorServe) sponsorOnFrame(sealed);
+        }
         // ALSO tee into a drainable ring, so a headless collector can pull frames via
         // recentReceived() even where the event stream isn't observable (loam-telemetry).
         std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -501,6 +505,142 @@ std::string LoamCoreImpl::recentReceived() {
     for (const auto& s : m_rxLog) { try { arr.push_back(LogosMap::parse(s)); } catch (...) {} }
     m_rxLog.clear();
     return arr.dump();
+}
+
+// ---- RLN sponsor (loam-transport ADR 0025) ----------------------------------------------------------
+// A phone has no rln_module and no libp2p of its own to reach the network's membership allocator, so a
+// desktop or hub asks for it: membership_allocation_client_module.request with the PHONE's commitment.
+// The allocator registers it and pays; the phone then reads its leaf, Merkle path and the valid roots
+// from the chain itself, and proves on the device. The secret never leaves the phone.
+
+namespace {
+// The logos.test fleet's DHT (kad, port 30304): the allocators advertise there.
+const char* const kFleetKad[] = {
+    "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30304/p2p/16Uiu2HAmPRGrrnz7MuSedbQhyPcSq3WhcEU8UoEL4i3F2P1n2zah",
+    "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30304/p2p/16Uiu2HAkx5NJcdztNbY9PXzkebJczz5hPLMzKxwEPUFT6Qzzxsxt",
+    "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30304/p2p/16Uiu2HAmPWyVUVYcMQkfUfUvUf1p41k1juvennoTBdRbYnoRUuPS",
+    "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30304/p2p/16Uiu2HAmNc1nzAbk5kDRXXUMYNDsJmrHampys3c85VxeCCGn7wLL",
+    "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30304/p2p/16Uiu2HAmUPTW6pFsYi77gtaVEcSgnt9YGbFnWveGVoek2F1dXRe1",
+    "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30304/p2p/16Uiu2HAm7fSsQ1Vhp9zyoGgJtiU4HfD8ciLtKiUV7C8W6asHucwq",
+};
+long long sponsorNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+// 32 bytes of lowercase hex, not all zero (the allocator refuses zero; it's not a commitment).
+bool isCommitmentHex(const std::string& h) {
+    if (h.size() != 64) return false;
+    bool nonzero = false;
+    for (char c : h) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        if (c != '0') nonzero = true;
+    }
+    return nonzero;
+}
+}  // namespace
+
+std::string LoamCoreImpl::rlnSponsor(std::string commitmentHex) {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    return sponsorStart(commitmentHex, false);
+}
+
+std::string LoamCoreImpl::sponsorStart(const std::string& commitmentIn, bool served) {
+    std::string c = commitmentIn;
+    for (auto& ch : c) ch = (char)std::tolower((unsigned char)ch);
+    if (!isCommitmentHex(c)) return nlohmann::json({{"error", "commitment: expected 32 bytes of hex, not zero"}}).dump();
+    const long long now = sponsorNowMs();
+    if (m_sponsor.contains(c)) {
+        const auto& e = m_sponsor[c];
+        const std::string st = e.value("state", std::string());
+        // one request at a time per commitment; a grant is final; a failure may be asked again after 10 min
+        if (st == "pending" || st == "granted" || (st == "failed" && now - e.value("doneMs", 0LL) < 600000)) {
+            if (served) sponsorAnnounce(c);
+            return e.dump();
+        }
+    }
+    if (served) {
+        // A served hub is open to anyone on the topic; the allocator is the network's, so keep our share small.
+        while (!m_sponsorTimes.empty() && now - m_sponsorTimes.front() > 3600000) m_sponsorTimes.pop_front();
+        if (m_sponsorTimes.size() >= 20) {
+            m_sponsor[c] = {{"state", "failed"}, {"kind", "busy"}, {"error", "this hub sponsored 20 memberships in the last hour; ask again later"},
+                            {"startedMs", now}, {"doneMs", now}};
+            sponsorAnnounce(c);
+            return m_sponsor[c].dump();
+        }
+        m_sponsorTimes.push_back(now);
+    }
+    if (!m_allocClient) m_allocClient = std::make_unique<logos::LpClient>("membership_allocation_client_module", "loam_core");
+    m_sponsor[c] = {{"state", "pending"}, {"startedMs", now}, {"served", served}};
+    // auth "peer-any": what the network's allocators serve (rln_module asks the same way). It grants ONE
+    // membership per asking libp2p peer id and registry: the client module's key (allocation_node.key).
+    nlohmann::json args = {{"config", kRegistryConfig}, {"identityCommitment", c}, {"rate", 100},
+                           {"authType", "peer-any"}, {"bootstrapPeers", nlohmann::json::array()}};
+    for (const char* p : kFleetKad) args["bootstrapPeers"].push_back(p);
+    std::fprintf(stderr, "loam_core: RLN sponsor: asking the allocator for %.16s…%s\n", c.c_str(), served ? " (served)" : "");
+    // The client looks allocators up on the DHT and waits for the registration: minutes, not the IPC default.
+    m_allocClient->invokeAsync("request", nlohmann::json::array({args.dump()}),
+        [this, c](nlohmann::json r) {
+            std::lock_guard<std::recursive_mutex> lk(m_mtx);
+            auto& e = m_sponsor[c];
+            e["doneMs"] = sponsorNowMs();
+            const nlohmann::json v = rlnUnwrap(r);
+            if (r.is_null()) {
+                e["state"] = "failed"; e["kind"] = "unavailable";
+                e["error"] = "membership_allocation_client_module didn't answer (installed? loaded?)";
+            } else if (v.is_object() && v.contains("leaf_index")) {
+                e["state"] = "granted"; e["leafIndex"] = v["leaf_index"];
+                if (v.contains("tx_hash")) e["tx"] = v["tx_hash"];
+                if (v.contains("allocatorPeerId")) e["allocator"] = v["allocatorPeerId"];
+            } else {
+                e["state"] = "failed";
+                if (v.is_object()) {
+                    e["kind"] = v.value("kind", std::string("failed"));
+                    e["error"] = v.contains("error") && v["error"].is_string() ? v["error"].get<std::string>() : v.dump().substr(0, 300);
+                    if (v.contains("reason")) e["reason"] = v["reason"];
+                    if (v.contains("discovery")) e["discovery"] = v["discovery"];
+                    if (v.value("unconfirmed", false)) e["state"] = "unconfirmed";
+                } else {
+                    e["kind"] = "failed"; e["error"] = r.dump().substr(0, 300);
+                }
+            }
+            std::fprintf(stderr, "loam_core: RLN sponsor %.16s…: %s\n", c.c_str(), e.dump().c_str());
+            if (e.value("served", false)) sponsorAnnounce(c);
+        }, 240000);
+    if (served) sponsorAnnounce(c);
+    return m_sponsor[c].dump();
+}
+
+std::string LoamCoreImpl::rlnSponsorStatus() {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    nlohmann::json out = m_sponsor;
+    out["_serving"] = m_sponsorServe;
+    return out.dump();
+}
+
+std::string LoamCoreImpl::rlnSponsorServe(std::string on) {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    m_sponsorServe = on == "1" || on == "true";
+    if (m_sponsorServe) { ensureBearers(""); m_bearers.joinAll(kSponsorTopic); }
+    std::fprintf(stderr, "loam_core: RLN sponsor: %s %s\n", m_sponsorServe ? "serving" : "not serving", kSponsorTopic);
+    return "";
+}
+
+// A phone asks: {"v":1,"op":"sponsor","commitment":"<64 hex>"}. Plain JSON; it holds nothing secret.
+void LoamCoreImpl::sponsorOnFrame(const std::string& payload) {
+    const auto j = nlohmann::json::parse(payload, nullptr, false);
+    if (!j.is_object() || j.value("op", std::string()) != "sponsor") return;   // our own answers come back too
+    if (!j.contains("commitment") || !j["commitment"].is_string()) return;
+    sponsorStart(j["commitment"].get<std::string>(), true);
+}
+
+// The answer on the topic: {"v":1,"op":"sponsored","commitment",state,leafIndex?,kind?,error?}. The phone
+// trusts the chain, not this; the answer is for showing progress and errors.
+void LoamCoreImpl::sponsorAnnounce(const std::string& c) {
+    if (!m_sponsorServe || !m_sponsor.contains(c)) return;
+    const auto& e = m_sponsor[c];
+    nlohmann::json a = {{"v", 1}, {"op", "sponsored"}, {"commitment", c}, {"state", e.value("state", std::string())}};
+    for (const char* k : {"leafIndex", "kind", "error", "reason"}) if (e.contains(k)) a[k] = e[k];
+    m_bearers.sendSealed(kSponsorTopic, a.dump());
 }
 
 // Transport stall: the delivery node stopped answering (its FFI wedged with "request queue full", or the

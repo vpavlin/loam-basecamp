@@ -134694,6 +134694,11 @@
         "delivery_module": "delivery_module",
         "keycard": "keycard",
         "logos-module-builder": "logos-module-builder_24",
+        "membership_allocation_client_module": [
+          "delivery_module",
+          "rln_module",
+          "membership_allocation_client_module"
+        ],
         "rln_module": [
           "delivery_module",
           "rln_module"
