@@ -110,6 +110,16 @@ public:
     // (the hub can `call` this even where it can't stream the event) — e.g. loam-telemetry capture.
     std::string recentReceived();
 
+    // --- RLN sponsor (loam-transport ADR 0025): register ANOTHER device's RLN identity (a phone's) in the
+    // logos.test registry through the network's membership allocator, which pays. The phone keeps its
+    // secret; only the public commitment (32-byte little-endian hex) travels. Needs the optional
+    // membership_allocation_client_module. rlnSponsor answers at once; the allocator takes minutes.
+    std::string rlnSponsor(std::string commitmentHex);
+    // {commitment: {state: pending|granted|failed, leafIndex?, error?, kind?, startedMs, doneMs?}}
+    std::string rlnSponsorStatus();
+    // "1": serve requests that phones publish on the sponsor topic (a hub); "0": stop.
+    std::string rlnSponsorServe(std::string on);
+
 protected:
     void onContextReady() override;
 
@@ -168,6 +178,15 @@ private:
     void rlnPoll(long long nowMs);       // every 30 s: membership state, then this epoch's quota
     void rlnNoteState(const nlohmann::json& reply);
     static nlohmann::json rlnUnwrap(const nlohmann::json& reply);
+    std::unique_ptr<logos::LpClient> m_allocClient;   // membership_allocation_client_module (rlnSponsor)
+    nlohmann::json m_sponsor = nlohmann::json::object();
+    bool m_sponsorServe = false;
+    std::deque<long long> m_sponsorTimes;            // starts in the last hour (served requests are capped)
+    static constexpr const char* kSponsorTopic = "/loam/1/rln-sponsor/json";
+    static constexpr const char* kRegistryConfig = "e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
+    std::string sponsorStart(const std::string& commitment, bool served);
+    void sponsorAnnounce(const std::string& commitment);
+    void sponsorOnFrame(const std::string& payload);
     std::vector<logos::LpSubscription> m_rawSubs;
     loamid::IdentityStore* m_idStore = nullptr; // loam ADR 0004 identity service (lazy-init; new/delete in .cpp)
     bool m_built = false, m_started = false, m_forceMesh = false;

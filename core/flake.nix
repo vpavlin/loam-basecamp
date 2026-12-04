@@ -8,6 +8,9 @@
     # rln_module (0.20, required by delivery_module 0.4.0): a hard dependency so installing loam_core brings the RLN stack, and
     # with it a membership (rln_module asks the network's allocators by itself). Same rev as delivery.
     rln_module.follows = "delivery_module/rln_module";
+    # membership_allocation_client_module (optional): rlnSponsor asks the network's allocator for a phone's
+    # membership (loam-transport ADR 0025). The same rev rln_module uses.
+    membership_allocation_client_module.follows = "delivery_module/rln_module/membership_allocation_client_module";
     # keycard: universal-interface port of Alisher's module (vpavlin/keycard-basecamp port/0.3).
     keycard.url = "github:vpavlin/keycard-basecamp/5e89fdf6ad226d3b0710d057b840f19f6d0b80e7";
     # shrooms_mesh: sibling module (a Loam bearer over the Shrooms mesh), optional like keycard.
