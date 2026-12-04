@@ -283,6 +283,7 @@ public:
         // the entry nodes (peer exchange can't recover from 0). Twice as long before the first connect,
         // three times as long on an adopted node. 0 = off.
         int peerlessSeconds = 30;
+        int startInProgressRetrySeconds = 30;   // retry a start refused as "a start is in progress"
         int reconnectCooldownSeconds = 45;
         // Adopting a node another module created: if it isn't running (getConnectionStatus) after
         // this long, start it. getConnectionStatus also says Disconnected for a node that IS started
@@ -319,8 +320,9 @@ public:
         }
         if (!m_ops.createNode) { m_starting = false; fail("delivery_module has no createNode"); return; }
         m_ops.createNode(m_cfg.nodeConfigJson, [this](bool ok, const std::string &err) {
-            if (!ok && isAlreadyInitialized(err)) { adopt(); return; }
+            if (!ok && isAlreadyInitialized(err)) { m_nodeMade = true; adopt(); return; }
             if (!ok) { m_starting = false; fail("createNode: " + err); return; }
+            m_nodeMade = true;
             startNode();
         });
     }
@@ -355,6 +357,7 @@ public:
     // Call every few seconds (loam_core: 3 s). Polls metrics for the peer count (when Ops::metrics
     // is set), runs the peerless watchdog and the adopt fallback.
     void tick(long long nowMs) {
+        if (m_inProgressSinceMs && !m_ready) probeAdopted();
         if (m_startAgainAtMs && steadyMs() >= m_startAgainAtMs) { m_startAgainAtMs = 0; startNode(); return; }
         if (m_adopting && !m_ready) {
             if (m_adoptAtMs == 0) m_adoptAtMs = nowMs;
@@ -402,6 +405,10 @@ public:
         // A restart that never reported back (the node was hung) blocks a new one for 60 s only.
         const long long now = steadyMs();
         if (!m_everReady || (m_reconnecting && now - m_reconnectAtMs < 60000)) return;
+        // A start still in progress (e.g. after wake, while the network comes back): let it finish rather
+        // than stop it and start again, which only gets "a start is in progress". After 3 minutes it may be
+        // hung for good: then stop and start after all.
+        if (m_inProgressSinceMs && now - m_inProgressSinceMs < 180000) return;
         m_reconnecting = true; m_reconnectAtMs = now; m_ready = false; m_stopWaitSinceMs = 0; m_startAgainAtMs = 0;
         auto again = [this]() { startNode(); };
         if (m_ops.stop) m_ops.stop([again](bool, const std::string &) { again(); });
@@ -482,7 +489,7 @@ private:
         m_probeInFlight = true;
         m_ops.connectionStatus([this](bool ok, const std::string &status) {
             m_probeInFlight = false;
-            if (ok && isRunning(status) && m_adopting && !m_ready) becomeReady();
+            if (ok && isRunning(status) && (m_adopting || m_inProgressSinceMs) && !m_ready) becomeReady();
         });
     }
 public:
@@ -493,17 +500,18 @@ public:
     // delivery_module 0.4 answers stop() before the node has stopped, and refuses a start until then
     // ("cannot start before a stop completes"). Not an error: start again every 2 s, after 3 minutes every 30 s.
     static bool isStillStopping(const std::string &err) { return err.find("before a stop completes") != std::string::npos; }
-    // Another module sharing the node started it at the same moment ("cannot start while a start is in
-    // progress"; seen on a fresh Basecamp where two modules come up together). Not an error either: that
-    // start will finish. Wait for it like an adopted node: probe it, take its nodeStarted, and start it
-    // ourselves only if it still isn't running after adoptStartAfterSeconds.
+    // "cannot start while a start is in progress": an earlier start is still running. Our own (a reconnect
+    // after the machine woke up, whose start hangs while the network comes back) or another module's on the
+    // shared node. Not an error: wait for that start (its nodeStarted, or the node reporting Connected), and
+    // try again every startInProgressRetrySeconds (30 s) in case it died without a word.
     static bool isStartInProgress(const std::string &err) { return err.find("start is in progress") != std::string::npos; }
 private:
     bool startAgainLater(const std::string &err) {
         if (isStartInProgress(err)) {
-            warn("another module is starting the shared delivery node; waiting for it");
-            m_adopting = true; m_adoptStarted = false; m_adoptAtMs = 0;
+            const long long now = steadyMs();
+            if (m_inProgressSinceMs == 0) { m_inProgressSinceMs = now; warn("a start of the delivery node is still in progress; waiting for it"); }
             m_awaitStart = (bool)m_ops.onNodeStarted;
+            m_startAgainAtMs = now + (long long)m_cfg.startInProgressRetrySeconds * 1000;
             probeAdopted();
             return true;
         }
@@ -533,6 +541,9 @@ private:
         });
     }
     void onStarted(bool ok, const std::string &msg) {
+        // The node runs: be ready, whoever's start this was and whether we still waited for it (an earlier
+        // start can succeed after a later one was refused). Never stay in error over a running node.
+        if (ok && !m_ready && m_nodeMade) { becomeReady(); return; }
         if (!m_awaitStart) return;
         m_awaitStart = false;
         if (!ok && startAgainLater(msg)) return;
@@ -542,7 +553,7 @@ private:
     void becomeReady() {
         const bool wasReady = m_everReady;
         m_ready = true; m_starting = false; m_reconnecting = false; m_adopting = false; m_everReady = true;
-        m_awaitStart = false; m_startAgainAtMs = 0; m_stopWaitSinceMs = 0; m_error.clear();
+        m_awaitStart = false; m_startAgainAtMs = 0; m_stopWaitSinceMs = 0; m_inProgressSinceMs = 0; m_error.clear();
         if (m_cfg.resubscribeAfterReady && !wasReady) subscribeReceive();
         for (const auto &t : m_topics) doJoin(t);
         if (onReady) onReady();
@@ -579,6 +590,8 @@ private:
     bool m_awaitStart = false, m_startSubscribed = false;
     bool m_adopted = false, m_adopting = false, m_adoptStarted = false, m_probeInFlight = false;
     long long m_adoptAtMs = 0;
+    bool m_nodeMade = false;                 // createNode succeeded (or another module had made it)
+    long long m_inProgressSinceMs = 0;       // waiting for a start that is still in progress
     bool m_metricsInFlight = false, m_everConnected = false;
     long long m_startAgainAtMs = 0, m_stopWaitSinceMs = 0;
     long long m_zeroSinceMs = 0, m_lastReconnectMs = 0, m_reconnectAtMs = 0;

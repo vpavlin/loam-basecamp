@@ -225,19 +225,19 @@ static void lifecycle() {
         t.tick(64600);
         check(d.count("start") == 3 && t.ready() && err.empty() && d.subscribed.size() == 2, "started again once stopped, topics joined again");
     }
-    {   // Two modules start the shared node at once; ours loses (its nodeStarted says "start is in progress").
+    {   // Two modules start the shared node at once; ours is refused ("a start is in progress", as nodeStarted).
         Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
         DeliveryTransport<J> t(d.ops(), cfg);
         std::string err; t.onError = [&](const std::string &e) { err = e; };
         t.join(topic); t.start();
         d.started(false, "failed to start: cannot start while a start is in progress");
-        check(!t.ready() && err.empty() && t.status() == "adopting", "start in progress (event): not an error, waiting for the other start");
+        check(!t.ready() && err.empty() && t.status() == "starting", "start in progress (event): not an error, still starting");
         t.tick(1000); t.tick(30000);
-        check(d.count("start") == 1, "does not start it again while the other start runs");
+        check(d.count("start") == 1, "does not start it again at once");
         d.started(true, "");
-        check(t.ready() && err.empty() && d.subscribed.size() == 1, "ready when the other module's start finishes, topic joined");
+        check(t.ready() && err.empty() && d.subscribed.size() == 1, "ready when the other start finishes, topic joined");
     }
-    {   // Same, but the refusal comes as start()'s reply.
+    {   // Same, but the refusal comes as start()'s reply; the node then reports Connected.
         Fake d; d.conn = "Disconnected"; DeliveryTransport<J>::Config cfg;
         DeliveryTransport<J> t([&] { auto o = d.ops();
             o.start = [&d](auto cb) { d.calls.push_back("start"); cb(false, "cannot start while a start is in progress"); };
@@ -246,7 +246,7 @@ static void lifecycle() {
         t.start();
         check(!t.ready() && err.empty(), "start in progress (reply): not an error");
         d.conn = "Connected"; t.tick(5000);
-        check(t.ready() && err.empty(), "ready once the node is running (probe)");
+        check(t.ready() && err.empty(), "ready once the node reports Connected (probe)");
     }
     {   // We win, but the loser's refusal reaches us first (nodeStarted goes to every module).
         Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
@@ -257,15 +257,43 @@ static void lifecycle() {
         d.started(true, "");
         check(t.ready() && err.empty(), "the other module's refusal doesn't fail our own start");
     }
-    {   // The other start never finishes: start it ourselves after adoptStartAfterSeconds.
-        Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
+    {   // The start in progress never reports back: try again after startInProgressRetrySeconds.
+        Fake d; d.conn = "Disconnected"; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg; cfg.startInProgressRetrySeconds = 1;
         DeliveryTransport<J> t(d.ops(), cfg);
         t.start();
         d.started(false, "failed to start: cannot start while a start is in progress");
-        t.tick(1000); t.tick(92000);
-        check(d.count("start") == 2, "starts it again after 90 s");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        t.tick(2000);
+        check(d.count("start") == 2, "starts it again after the retry delay");
         d.started(true, "");
-        check(t.ready(), "ready after its own start");
+        check(t.ready(), "ready after that start");
+    }
+    {   // After wake: the peerless watchdog restarts the node, that start hangs (network still gone), a second
+        // start is refused as "in progress". Must not end in error; ready when the hung start completes.
+        Fake d; DeliveryTransport<J>::Config cfg;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.join(topic); t.start();
+        check(t.ready(), "wake: running before sleep");
+        d.nodeStartedEvent = false; d.conn = "Disconnected";
+        t.notePeers(4, 1000); t.notePeers(0, 2000); t.notePeers(0, 40000);
+        check(d.count("stop") == 1 && d.count("start") == 2 && !t.ready() && t.status() == "reconnecting", "wake: peerless, restarted, its start hangs");
+        d.started(false, "failed to start: cannot start while a start is in progress");
+        check(err.empty() && t.status() == "reconnecting", "wake: a refused second start is not an error");
+        t.notePeers(0, 100000); t.notePeers(0, 200000);
+        check(d.count("stop") == 1, "wake: the watchdog doesn't stop the node over the start in progress");
+        d.started(true, "");
+        check(t.ready() && err.empty() && d.subscribed.size() == 2, "wake: ready when the hung start completes, topic joined again");
+    }
+    {   // Never stay in error over a running node: a start that fails, then one that succeeds late.
+        Fake d; d.nodeStartedEvent = false; DeliveryTransport<J>::Config cfg;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.start();
+        d.started(false, "some failure");
+        check(!t.ready() && t.status().rfind("error", 0) == 0, "a real start failure is an error");
+        d.started(true, "");
+        check(t.ready() && t.status() == "ready", "a later nodeStarted success clears it: ready");
     }
     {   // A real createNode error.
         Fake d; d.createErr = "Invalid JSON config"; DeliveryTransport<J>::Config cfg;
