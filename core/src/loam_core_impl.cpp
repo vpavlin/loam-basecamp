@@ -424,9 +424,17 @@ void LoamCoreImpl::rlnClaim() {
 
 void LoamCoreImpl::rlnPoll(long long nowMs) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
-    if (m_rlnCfg.empty() || m_rlnPollInFlight || nowMs < m_rlnNextPollMs) return;
+    if (m_rlnCfg.empty() || m_rlnPollInFlight) return;
     if (!m_rlnInfo.contains("membership")) return;           // createNode hasn't asked yet
-    m_rlnNextPollMs = nowMs + 30000;
+    // The membership state changes rarely: every 30 s. The quota is a local read in rln_module and is what
+    // the card's bar shows, so while a membership is live it's read on every metrics tick (3 s).
+    if (nowMs >= m_rlnNextPollMs) {
+        m_rlnNextPollMs = nowMs + 30000;
+    } else {
+        const std::string st = m_rlnInfo.value("membership", std::string());
+        if (st == "active" || st == "grace_period") rlnQuota();
+        return;
+    }
     if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
     m_rlnPollInFlight = true;
     m_rlnClient->invokeAsync("get_membership_state", nlohmann::json::array({kLogosTestRegistry, kDeliveryRlnId}),
@@ -440,12 +448,23 @@ void LoamCoreImpl::rlnPoll(long long nowMs) {
             if ((st == "none" || st == "unknown" || st == "failed" || st == "expired" || st == "erased")
                 && nowMs - m_rlnLastClaimMs > 3600000) { rlnClaim(); return; }
             if (st != "active" && st != "grace_period") { m_rlnInfo.erase("epoch"); return; }
+            rlnQuota();
+        }, 8000);
+}
+
+void LoamCoreImpl::rlnQuota() {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    if (m_rlnQuotaInFlight) return;
+    if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
+    m_rlnQuotaInFlight = true;
+    {
             const long long unixS = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
             m_rlnClient->invokeAsync("get_epoch_quota",
                 nlohmann::json::array({kLogosTestRegistry, kDeliveryRlnId, std::to_string(unixS)}),
                 [this, unixS](nlohmann::json q) {
                     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+                    m_rlnQuotaInFlight = false;
                     q = rlnUnwrap(q);
                     if (!q.is_object() || !q.contains("remaining")) return;
                     auto num = [&q](const char* k) -> long long {
@@ -455,9 +474,10 @@ void LoamCoreImpl::rlnPoll(long long nowMs) {
                     const long long limit = num("rate_limit"), remaining = num("remaining");
                     m_rlnInfo["epoch"] = {{"index", num("epoch_index")}, {"limit", limit}, {"remaining", remaining},
                                           {"used", limit > remaining ? limit - remaining : 0},
-                                          {"endsInSec", 600 - (unixS % 600)}};
+                                          {"endsInSec", 600 - (unixS % 600)},
+                                          {"endsAtUnix", unixS - (unixS % 600) + 600}};   // the view counts down to it every second
                 }, 8000);
-        }, 8000);
+    }
 }
 
 std::string LoamCoreImpl::metricsJson() {

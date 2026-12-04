@@ -162,6 +162,8 @@ private:
     bool m_rlnNodeOn = false;            // the node was created with RLN on
     bool m_rlnPollInFlight = false;
     long long m_rlnNextPollMs = 0, m_rlnLastClaimMs = 0;
+    void rlnQuota();                     // rln_module.get_epoch_quota → rlnInfo.epoch
+    bool m_rlnQuotaInFlight = false;
     void rlnClaim();                     // rln_module.ensure_membership (public allocator); no-op while one is live
     void rlnPoll(long long nowMs);       // every 30 s: membership state, then this epoch's quota
     void rlnNoteState(const nlohmann::json& reply);

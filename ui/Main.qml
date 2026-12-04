@@ -150,6 +150,10 @@ Item {
       visible: !!root.metrics.rlnInfo
       property var ri: root.metrics.rlnInfo || ({})
       property var ep: ri.epoch || null
+      // Seconds to the next window, counted down every second here (the quota itself comes every ~3 s).
+      property real nowS: Date.now() / 1000
+      property int leftS: ep ? (ep.endsAtUnix ? Math.max(0, ep.endsAtUnix - nowS) : (ep.endsInSec || 0)) : 0
+      Timer { interval: 1000; repeat: true; running: rlnCard.visible && rlnCard.ep !== null; onTriggered: rlnCard.nowS = Date.now() / 1000 }
       property real frac: ep && ep.limit > 0 ? ep.used / ep.limit : 0
       Layout.fillWidth: true
       radius: Theme.spacing.radiusSmall
@@ -178,7 +182,7 @@ Item {
           }
         }
         LogosText { textFormat: Text.PlainText; visible: rlnCard.ep !== null
-          text: rlnCard.ep ? ("Sent " + rlnCard.ep.used + " of " + rlnCard.ep.limit + " this window  ·  " + rlnCard.ep.remaining + " left  ·  next window in " + root.mmss(rlnCard.ep.endsInSec)) : ""
+          text: rlnCard.ep ? ("Sent " + rlnCard.ep.used + " of " + rlnCard.ep.limit + " this window  ·  " + rlnCard.ep.remaining + " left  ·  next window in " + root.mmss(rlnCard.leftS)) : ""
           color: rlnCard.frac >= 0.8 ? Theme.palette.warning : Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall }
         LogosText { textFormat: Text.PlainText; visible: text.length > 0
           text: root.rlnNote(rlnCard.ri, rlnCard.frac)
