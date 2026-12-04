@@ -70,8 +70,16 @@ void LoamCoreImpl::ensureBearers(const std::string& cfgJson) {
         // otherwise. A v0.4 node can't be made again with another config, so a membership that arrives
         // later takes effect at the next Basecamp start (metrics' "rln" says so).
         ops.createNode = [this](const std::string& cfg, DB::Cb cb) {
+            // Through the raw client with a long timeout, not the generated createNodeAsync: that waits the
+            // protocol default, and making a node with RLN on (the plugin loads the membership and the tree)
+            // takes longer, so the reply came back null while delivery_module went on making the node.
             auto create = [this, cb](const std::string& c) {
-                modules().delivery_module.createNodeAsync(c, [cb](StdLogosResult r) { cb(r.success, r.error); });
+                if (!m_rawDelivery) m_rawDelivery = std::make_unique<logos::LpClient>("delivery_module", "loam_core");
+                m_rawDelivery->invokeAsync("createNode", nlohmann::json::array({c}),
+                    [cb](nlohmann::json j) {
+                        if (!j.is_object()) { cb(false, "delivery_module didn't answer createNode within 3 minutes"); return; }
+                        cb(j.value("success", false), j.contains("error") && j["error"].is_string() ? j["error"].get<std::string>() : std::string());
+                    }, kCreateNodeTimeoutMs);
             };
             if (m_rlnCfg.empty()) { create(cfg); return; }
             if (!m_rlnClient) m_rlnClient = std::make_unique<logos::LpClient>("rln_module", "loam_core");
@@ -458,7 +466,10 @@ std::string LoamCoreImpl::metricsJson() {
     LogosMap m = LogosMap::parse(m_bearers.metricsJson(), nullptr, false);
     if (!m.is_object()) return m_bearers.metricsJson();
     m["rln"] = m_rlnMode;
-    if (!m_rlnCfg.empty()) m["rlnInfo"] = m_rlnInfo;
+    if (!m_rlnCfg.empty()) {
+        m["rlnInfo"] = m_rlnInfo;
+        m["rlnInfo"]["nodeUp"] = (bool)(m_delivery && m_delivery->ready());   // proofs only go out on a running node
+    }
     return m.dump();
 }
 

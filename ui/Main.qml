@@ -55,6 +55,7 @@ Item {
   function mmss(sec) { var s = Math.max(0, Math.floor(sec || 0)); return Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60); }
   function rlnHeadline(ri) {
     var m = ri.membership || "";
+    if ((m === "active" || m === "grace_period") && ri.nodeRln && ri.nodeUp === false) return "Membership active · node not connected";
     if (m === "active" || m === "grace_period") return ri.nodeRln ? "On" : "Membership ready";
     if (m === "claiming" || m === "pending") return "Getting a membership…";
     if (m === "none") return "No membership yet";
@@ -65,7 +66,7 @@ Item {
   }
   function rlnColor(ri) {
     var m = ri.membership || "";
-    if ((m === "active" || m === "grace_period") && ri.nodeRln) return Theme.palette.success;
+    if ((m === "active" || m === "grace_period") && ri.nodeRln) return ri.nodeUp === false ? Theme.palette.warning : Theme.palette.success;
     if (m === "failed" || m === "expired" || m === "unavailable") return Theme.palette.error;
     return Theme.palette.warning;
   }
@@ -76,6 +77,7 @@ Item {
     if (ri.appliesAtNextStart) return "You have a membership. It's used from the next time Basecamp starts; until then messages go without proofs (the network doesn't require them yet).";
     if (m === "claiming" || m === "pending") return (ri.detail ? ri.detail + ". " : "") + "Loam asks the network's free allocator; this takes a few minutes.";
     if (m === "failed" || m === "unavailable") return (ri.detail || "") + (m === "failed" ? " Loam tries again every hour." : "");
+    if ((m === "active" || m === "grace_period") && ri.nodeRln && ri.nodeUp === false) return "The Logos network node isn't running yet, so nothing is sent. The count is the proofs this computer made in this window.";
     if ((m === "active" || m === "grace_period") && ri.nodeRln) return "Every message carries a proof from this computer's membership. Every app on it shares the limit.";
     return "";
   }

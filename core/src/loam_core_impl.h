@@ -156,6 +156,7 @@ private:
     static constexpr const char* kLogosTestRegistry = "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
     static bool hasActiveMembership(const nlohmann::json& reply);
     // RLN membership (loam-transport ADR 0024): Loam claims one itself and reports it in metrics' "rlnInfo".
+    static constexpr int kCreateNodeTimeoutMs = 180000;   // a node made with RLN on takes longer than the IPC default
     static constexpr const char* kDeliveryRlnId = "5e269b6a19fce081f5808b13442dcbc3522197638dd38df5a28bc4e55236b977";
     nlohmann::json m_rlnInfo = nlohmann::json::object();   // membership, step, detail, rateLimit, nodeRln, epoch…
     bool m_rlnNodeOn = false;            // the node was created with RLN on

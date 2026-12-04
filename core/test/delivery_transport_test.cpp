@@ -302,6 +302,34 @@ static void lifecycle() {
         t.start();
         check(!t.ready() && err.find("Invalid JSON") != std::string::npos && t.status().rfind("error", 0) == 0, "createNode error is reported");
     }
+    {   // createNode unanswered (a node made with RLN outlasts the IPC wait): it's not final. Ask again; the
+        // node delivery_module made meanwhile answers "already initialized" and is adopted.
+        Fake d; d.createErr = "expected a result object, got null"; d.conn = "Connected";
+        DeliveryTransport<J>::Config cfg; cfg.createNodeRetrySeconds = 1;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        std::string err; t.onError = [&](const std::string &e) { err = e; };
+        t.start();
+        check(!t.ready() && err.find("got null") != std::string::npos, "unanswered createNode is reported");
+        t.tick(500);
+        check(d.count("createNode") == 1, "not asked again before the retry delay");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        d.createErr = "Node already initialized";
+        t.tick(2000);
+        check(d.count("createNode") == 2, "createNode asked again after the retry delay");
+        for (int i = 0; i < 3 && !t.ready(); ++i) t.tick(3000 + i * 1000);
+        check(t.ready(), "the node made meanwhile is adopted: ready");
+    }
+    {   // A createNode that keeps failing keeps being retried; it succeeds on a later try.
+        Fake d; d.createErr = "boom"; DeliveryTransport<J>::Config cfg; cfg.createNodeRetrySeconds = 1;
+        DeliveryTransport<J> t(d.ops(), cfg);
+        t.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        d.createErr.clear();
+        t.tick(2000);
+        check(d.count("createNode") == 2 && d.count("start") == 1, "second createNode succeeds and starts the node");
+        d.started(true, "");
+        check(t.ready(), "ready after the retried createNode");
+    }
 }
 
 int main(int argc, char **argv) {
