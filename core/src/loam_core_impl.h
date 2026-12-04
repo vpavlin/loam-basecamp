@@ -155,6 +155,16 @@ private:
     std::string m_rlnMode = "off";                 // metrics' "rln"
     static constexpr const char* kLogosTestRegistry = "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
     static bool hasActiveMembership(const nlohmann::json& reply);
+    // RLN membership (loam-transport ADR 0024): Loam claims one itself and reports it in metrics' "rlnInfo".
+    static constexpr const char* kDeliveryRlnId = "5e269b6a19fce081f5808b13442dcbc3522197638dd38df5a28bc4e55236b977";
+    nlohmann::json m_rlnInfo = nlohmann::json::object();   // membership, step, detail, rateLimit, nodeRln, epoch…
+    bool m_rlnNodeOn = false;            // the node was created with RLN on
+    bool m_rlnPollInFlight = false;
+    long long m_rlnNextPollMs = 0, m_rlnLastClaimMs = 0;
+    void rlnClaim();                     // rln_module.ensure_membership (public allocator); no-op while one is live
+    void rlnPoll(long long nowMs);       // every 30 s: membership state, then this epoch's quota
+    void rlnNoteState(const nlohmann::json& reply);
+    static nlohmann::json rlnUnwrap(const nlohmann::json& reply);
     std::vector<logos::LpSubscription> m_rawSubs;
     loamid::IdentityStore* m_idStore = nullptr; // loam ADR 0004 identity service (lazy-init; new/delete in .cpp)
     bool m_built = false, m_started = false, m_forceMesh = false;

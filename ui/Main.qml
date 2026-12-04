@@ -51,6 +51,34 @@ Item {
       callCore("status", [], function (st) { root.statusText = st; root.refreshBusy = false; });
     });
   }
+  // RLN card text (metrics' rlnInfo from loam_core)
+  function mmss(sec) { var s = Math.max(0, Math.floor(sec || 0)); return Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60); }
+  function rlnHeadline(ri) {
+    var m = ri.membership || "";
+    if (m === "active" || m === "grace_period") return ri.nodeRln ? "On" : "Membership ready";
+    if (m === "claiming" || m === "pending") return "Getting a membership…";
+    if (m === "none") return "No membership yet";
+    if (m === "expired") return "Membership expired";
+    if (m === "failed") return "Couldn't get a membership";
+    if (m === "unavailable") return "RLN module missing";
+    return m || "Checking…";
+  }
+  function rlnColor(ri) {
+    var m = ri.membership || "";
+    if ((m === "active" || m === "grace_period") && ri.nodeRln) return Theme.palette.success;
+    if (m === "failed" || m === "expired" || m === "unavailable") return Theme.palette.error;
+    return Theme.palette.warning;
+  }
+  function rlnNote(ri, frac) {
+    var m = ri.membership || "";
+    if (frac >= 1) return "This window's messages are used up: new messages fail until the next window, and apps catch up after.";
+    if (frac >= 0.8) return "Close to this window's limit. Every app on this computer shares it.";
+    if (ri.appliesAtNextStart) return "You have a membership. It's used from the next time Basecamp starts; until then messages go without proofs (the network doesn't require them yet).";
+    if (m === "claiming" || m === "pending") return (ri.detail ? ri.detail + ". " : "") + "Loam asks the network's free allocator; this takes a few minutes.";
+    if (m === "failed" || m === "unavailable") return (ri.detail || "") + (m === "failed" ? " Loam tries again every hour." : "");
+    if ((m === "active" || m === "grace_period") && ri.nodeRln) return "Every message carries a proof from this computer's membership. Every app on it shares the limit.";
+    return "";
+  }
   // friendly name + a plain "when & why" per bearer — matches the mobile Loam app.
   function bearerInfo(name) {
     if (name === "delivery") return { label: "Logos network",
@@ -112,6 +140,49 @@ Item {
       }
     }
     LogosText { textFormat: Text.PlainText; text: root.statusText; color: Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall }
+
+    // RLN: the device's membership and this epoch's quota (loam-transport ADR 0024)
+    LogosText { textFormat: Text.PlainText; visible: !!root.metrics.rlnInfo; text: "SPAM PROTECTION (RLN)"; color: Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall; Layout.topMargin: Theme.spacing.small }
+    Rectangle {
+      id: rlnCard
+      visible: !!root.metrics.rlnInfo
+      property var ri: root.metrics.rlnInfo || ({})
+      property var ep: ri.epoch || null
+      property real frac: ep && ep.limit > 0 ? ep.used / ep.limit : 0
+      Layout.fillWidth: true
+      radius: Theme.spacing.radiusSmall
+      color: Theme.palette.surface
+      border.color: Theme.palette.border; border.width: 1
+      implicitHeight: rlncol.implicitHeight + Theme.spacing.medium * 2
+      ColumnLayout {
+        id: rlncol
+        anchors.fill: parent; anchors.margins: Theme.spacing.medium; spacing: Theme.spacing.small
+        RowLayout {
+          Layout.fillWidth: true; spacing: Theme.spacing.small
+          Rectangle { width: 9; height: 9; radius: 4; Layout.alignment: Qt.AlignVCenter
+            color: root.rlnColor(rlnCard.ri) }
+          LogosText { textFormat: Text.PlainText; text: root.rlnHeadline(rlnCard.ri); font.bold: true; color: Theme.palette.text }
+          Item { Layout.fillWidth: true }
+          LogosText { textFormat: Text.PlainText; visible: (rlnCard.ri.rateLimit || 0) > 0
+            text: rlnCard.ri.rateLimit + " messages / 10 min"; color: Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall }
+        }
+        // this epoch: used of limit, as a bar
+        Rectangle {
+          visible: rlnCard.ep !== null
+          Layout.fillWidth: true; height: 6; radius: 3; color: Theme.palette.border
+          Rectangle {
+            width: parent.width * Math.min(1, rlnCard.frac); height: parent.height; radius: 3
+            color: rlnCard.frac >= 1 ? Theme.palette.error : rlnCard.frac >= 0.8 ? Theme.palette.warning : Theme.palette.success
+          }
+        }
+        LogosText { textFormat: Text.PlainText; visible: rlnCard.ep !== null
+          text: rlnCard.ep ? ("Sent " + rlnCard.ep.used + " of " + rlnCard.ep.limit + " this window  ·  " + rlnCard.ep.remaining + " left  ·  next window in " + root.mmss(rlnCard.ep.endsInSec)) : ""
+          color: rlnCard.frac >= 0.8 ? Theme.palette.warning : Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall }
+        LogosText { textFormat: Text.PlainText; visible: text.length > 0
+          text: root.rlnNote(rlnCard.ri, rlnCard.frac)
+          color: Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+      }
+    }
 
     // identity
     LogosText { textFormat: Text.PlainText; text: "IDENTITY"; color: Theme.palette.textTertiary; font.pixelSize: Theme.typography.sizeSmall; Layout.topMargin: Theme.spacing.small }
