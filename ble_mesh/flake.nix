@@ -22,14 +22,20 @@
       # "libQt6Bluetooth.so.6: cannot open shared object file" — and took loam_core and every app
       # on it down too. Bundle the library next to the plugin, built from the SAME Qt the module
       # links against, with RUNPATH=$ORIGIN; it needs only Core/DBus/Network, which the host has.
-      # Linux only: macOS frameworks need a separate check.
+      # macOS: Basecamp 0.4.x (Qt 6.9.2) ships no QtBluetooth.framework either, so ble_mesh failed with
+      # "Cannot load library … QtBluetooth.framework … (no such file)". Copying the framework into the
+      # installed module by hand no longer works: Basecamp 0.4 refuses modules whose files changed after
+      # install. Bundle the framework from the SAME Qt inside the darwin variant instead; the plugin finds it
+      # through its @loader_path rpath, and the framework's own Qt deps (Core/Network) come from the host.
       withQtBluetooth = system: lgxDrv:
         let
           pkgs = import nixpkgs { inherit system; };
           lgx = "${logos-package.packages.${system}.all}/bin/lgx";
           bt = "${pkgs.qt6.qtconnectivity}/lib/libQt6Bluetooth.so.6";
-        in if !pkgs.stdenv.isLinux then lgxDrv else
-          pkgs.runCommand lgxDrv.name { nativeBuildInputs = [ pkgs.jq pkgs.patchelf pkgs.gnutar pkgs.gzip ]; } ''
+          btFramework = "${pkgs.qt6.qtconnectivity}/lib/QtBluetooth.framework";
+        in
+          pkgs.runCommand lgxDrv.name { nativeBuildInputs = [ pkgs.jq pkgs.gnutar pkgs.gzip ]
+            ++ (if pkgs.stdenv.isLinux then [ pkgs.patchelf ] else [ pkgs.darwin.cctools pkgs.darwin.sigtool ]); } ''
             mkdir -p $out
             LGX=$(ls ${lgxDrv}/*.lgx)
             BNAME=$(basename "$LGX")
@@ -38,10 +44,28 @@
             tar -xzf "$LGX" -C "$tmpdir"
             for vdir in "$tmpdir"/variants/*/; do
               v=$(basename "$vdir")
-              case "$v" in linux-*) ;; *) continue ;; esac
-              cp -L ${bt} "$vdir/libQt6Bluetooth.so.6"
-              chmod u+w "$vdir/libQt6Bluetooth.so.6"
-              patchelf --set-rpath '$ORIGIN' "$vdir/libQt6Bluetooth.so.6"
+              case "$v" in
+                linux-*)
+                  cp -L ${bt} "$vdir/libQt6Bluetooth.so.6"
+                  chmod u+w "$vdir/libQt6Bluetooth.so.6"
+                  patchelf --set-rpath '$ORIGIN' "$vdir/libQt6Bluetooth.so.6"
+                  ;;
+                darwin-*)
+                  # Only the binary is needed (no headers); keep the Versions/A layout the plugin links to.
+                  mkdir -p "$vdir/QtBluetooth.framework/Versions/A"
+                  cp -L ${btFramework}/Versions/A/QtBluetooth "$vdir/QtBluetooth.framework/Versions/A/QtBluetooth"
+                  fw="$vdir/QtBluetooth.framework/Versions/A/QtBluetooth"
+                  chmod u+w "$fw"
+                  # Point the framework at the host's Qt (@rpath) instead of /nix/store, then re-sign
+                  # (arm64 refuses unsigned or edited Mach-O files).
+                  install_name_tool -id @rpath/QtBluetooth.framework/Versions/A/QtBluetooth "$fw"
+                  for dep in $(otool -L "$fw" | awk 'NR>1 {print $1}' | grep '^/nix/store/.*/Qt[A-Za-z]*\.framework/'); do
+                    install_name_tool -change "$dep" "@rpath/''${dep#*/lib/}" "$fw"
+                  done
+                  codesign -f -s - "$fw"
+                  ;;
+                *) continue ;;
+              esac
               main=$(jq -r --arg v "$v" '.main[$v]' "$tmpdir/manifest.json")
               ${lgx} add "$out/$BNAME" --variant "$v" --files "$vdir" --main "$main" -y
             done
